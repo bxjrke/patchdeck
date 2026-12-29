@@ -3,6 +3,8 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 from threading import Lock
 
@@ -25,6 +27,7 @@ class JsonStore:
         self._lock = Lock()
         self._settings = self._load_settings()
         self._services = self._load_services()
+        self.services_revision = 0
 
     @property
     def data_dir(self) -> Path:
@@ -63,6 +66,7 @@ class JsonStore:
             self._services_path,
             json.dumps([service.model_dump(mode="json") for service in services.values()], indent=2) + "\n",
         )
+        self.services_revision += 1
 
     def get_settings(self) -> Settings:
         with self._lock:
@@ -73,6 +77,28 @@ class JsonStore:
             self._save_settings_locked(settings)
             self._settings = settings
             return settings.model_copy(deep=True)
+
+    def patch_settings(self, changes: dict[str, object]) -> Settings:
+        with self._lock:
+            settings = Settings.model_validate({**self._settings.model_dump(), **changes})
+            self._save_settings_locked(settings)
+            self._settings = settings
+            return settings.model_copy(deep=True)
+
+    @contextmanager
+    def edit_services(self) -> Iterator[tuple[dict[str, ServiceConfig], Settings]]:
+        """Merge a completed Docker scan with the latest settings in one write."""
+        with self._lock:
+            services = {key: value.model_copy(deep=True) for key, value in self._services.items()}
+            yield services, self._settings.model_copy(deep=True)
+            if self._services.keys() - services.keys():
+                # Keep the last pre-removal snapshot without retaining stale entries
+                # or silently restoring install permissions for a reused name.
+                atomic_write_text(self.data_dir / "services.before-docker-sync.json",
+                                  self._services_path.read_text(encoding="utf-8"))
+            if services != self._services:
+                self._save_services_locked(services)
+                self._services = services
 
     def list_services(self) -> list[ServiceConfig]:
         with self._lock:
@@ -96,7 +122,12 @@ class JsonStore:
             if service_id not in self._services:
                 return False
             services = dict(self._services)
-            del services[service_id]
+            removed = services.pop(service_id)
+            if self._settings.docker_auto_sync and removed.container_name not in self._settings.docker_sync_excluded:
+                settings = self._settings.model_copy(deep=True)
+                settings.docker_sync_excluded.append(removed.container_name)
+                self._save_settings_locked(settings)
+                self._settings = settings
             self._save_services_locked(services)
             self._services = services
             return True

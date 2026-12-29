@@ -87,7 +87,8 @@ def test_html_pages() -> None:
     assert 'id="mqtt-state-label"' in settings_source
     assert "lucide" in settings_source
     assert "Docker Import" in settings_source
-    assert "The scan is always available manually" in settings_source
+    assert 'data-action="import-all"' in settings_source
+    assert 'id="docker-auto-sync" type="checkbox" role="switch"' in settings_source
     assert 'class="footer"' in settings_source
     assert 'data-i18n="footer"' not in settings_source
     assert 'aria-label="Patchdeck version"' in settings_source
@@ -105,7 +106,10 @@ def test_html_pages() -> None:
     assert 'data-lucide="refresh-cw"' in home_source
     assert 'data-i18n="refreshUpdates"' in home_source
     assert 'refreshAllServices()' in home_source
-    assert "api('/api/status?refresh=true')" in home_source
+    assert "'/api/status?refresh=true'" in home_source
+    assert "'/api/status?cached=true'" in home_source
+    assert 'id="service-search"' in home_source
+    assert 'data-action="retry-load"' in home_source
     assert 'spin-icon' in home_source
     assert "service.update_available ? 'download'" in home_source
     assert "'circle-alert' : 'check'" in home_source
@@ -273,7 +277,7 @@ def test_docker_import_enables_updates_by_default(monkeypatch) -> None:
 
     monkeypatch.setattr(docker_import, "docker_get", fake_docker_get)
 
-    candidates = docker_import.list_container_candidates(set())
+    candidates = docker_import.list_container_candidates([])
 
     assert candidates[0].suggested_service.update_enabled is True
     assert candidates[0].suggested_service.update_policy == "disabled"

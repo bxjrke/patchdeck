@@ -13,19 +13,21 @@ import threading
 import time
 import urllib.request
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from urllib.parse import quote
 
-from .docker_import import docker_get, icon_slug_for_service
-from .models import ServiceConfig, ServiceStatus, Settings, UpdatePolicy
+from .docker_import import SELF_UPDATE_HELPER_PREFIX, docker_get, icon_slug_for_service, sync_containers
+from .icon_cache import cache_service_icon
+from .models import DockerSyncResult, ServiceConfig, ServiceStatus, Settings, UpdatePolicy
 from .store import JsonStore, atomic_write_text
 
 DOCKER_BIN = os.environ.get("PATCHDECK_DOCKER_BIN", "/usr/bin/docker")
 COMPOSE_BIN = os.environ.get("PATCHDECK_COMPOSE_BIN", "/usr/libexec/docker/cli-plugins/docker-compose")
 _MQTT_UNSET = object()
-SELF_UPDATE_HELPER_PREFIX = "patchdeck-self-update-helper-"
+DOCKER_SYNC_INTERVAL = 300
 SAFE_DOCKER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 SELF_UPDATE_JOB_ID_RE = re.compile(r"^[0-9]{10}-[a-f0-9]{8}$")
 SELF_UPDATE_START_GRACE_SECONDS = 30
@@ -75,11 +77,18 @@ class UpdateEngine:
         self._audit_lock = threading.Lock()
         self._last_run_lock = threading.Lock()
         self._stop_event = threading.Event()
+        self._docker_sync_lock = threading.Lock()
+        self._docker_sync_wakeup = threading.Event()
+        self._icons_pending = threading.Event()
+        self.docker_sync_status: dict[str, Any] = {}
         self._background_threads: list[threading.Thread] = []
         self._mqtt_started = False
         self._mqtt_start_lock = threading.Lock()
         self._registry_cache_lock = threading.Lock()
-        self._force_registry_refresh_lock = threading.Lock()
+        # Only the read/merge/write step needs the file lock. Limit concurrent
+        # registry calls and serialize lookups for the same image.
+        self._image_locks = [threading.Lock() for _ in range(32)]
+        self._status_scan_lock = threading.Lock()
         self._queue_lock = threading.Condition(threading.Lock())
         self._queue_worker_started = False
         self._queue_worker_thread: threading.Thread | None = None
@@ -231,25 +240,37 @@ class UpdateEngine:
         with self._audit_lock:
             append_audit_log(self.state_dir, event, **fields)
 
-    def statuses(self, force_registry_refresh: bool = False) -> list[ServiceStatus]:
-        if force_registry_refresh:
-            with self._force_registry_refresh_lock:
-                return self._statuses(force_registry_refresh=True)
-        return self._statuses()
+    def statuses(self, force_registry_refresh: bool = False, *, cached_only: bool = False) -> list[ServiceStatus]:
+        if cached_only:
+            return self._statuses(cached_only=True)
+        with self._status_scan_lock:
+            return self._statuses(force_registry_refresh=force_registry_refresh)
 
-    def _statuses(self, force_registry_refresh: bool = False) -> list[ServiceStatus]:
+    def _statuses(self, force_registry_refresh: bool = False, *, cached_only: bool = False) -> list[ServiceStatus]:
         snapshot = docker_status_snapshot()
         last_runs = self.load_last_runs()
-        return sort_statuses([
-            self.service_status(
-                service,
-                force_registry_refresh=force_registry_refresh,
-                docker_snapshot=snapshot,
-                last_runs=last_runs,
-            )
-            for service in self.store.list_services()
-            if service.enabled
-        ])
+        services = [service for service in self.store.list_services() if service.enabled]
+        cache = load_json(self.registry_cache_file, {}) if cached_only else None
+
+        def check(service: ServiceConfig) -> ServiceStatus:
+            try:
+                return self.service_status(
+                    service, force_registry_refresh=force_registry_refresh,
+                    docker_snapshot=snapshot, last_runs=last_runs, cached_only=cached_only,
+                    registry_cache=cache,
+                )
+            except Exception as exc:
+                self.audit("status_check_failed", service=service.id, error=str(exc))
+                return ServiceStatus(
+                    service_id=service.id, id=service.id, name=service.name,
+                    container=service_container(service), image=service_image(service),
+                    registry_status="unavailable",
+                )
+
+        if cached_only or len(services) < 2:
+            return sort_statuses([check(service) for service in services])
+        with ThreadPoolExecutor(max_workers=4, thread_name_prefix="patchdeck-check") as pool:
+            return sort_statuses(list(pool.map(check, services)))
 
     def service_status(
         self,
@@ -257,6 +278,9 @@ class UpdateEngine:
         force_registry_refresh: bool = False,
         docker_snapshot: DockerStatusSnapshot | None = None,
         last_runs: dict[str, Any] | None = None,
+        *,
+        cached_only: bool = False,
+        registry_cache: dict[str, Any] | None = None,
     ) -> ServiceStatus:
         service_id = service.id
         active_update = self.active_update(service_id)
@@ -293,33 +317,50 @@ class UpdateEngine:
         container = service_container(service)
         detected_icon_slug = service.icon_slug or service.metadata.get("icon_slug") or icon_slug_for_service(service.name, image)
         labels, details, container_state = docker_status_from_snapshot(docker_snapshot, container)
-        if details is None:
+        if details is None and not cached_only:
             labels, details = docker_labels_for_container(container)
         if container_state is None:
-            container_state = docker_container_state(container)
+            container_state = "unknown" if cached_only else docker_container_state(container)
         current_label = label_version(labels)
         current_digest = comparable_image_digest(details, image)
         latest_label, latest_digest = (None, None)
+        registry_status = None
+        registry_checked_at = None
         if image:
             local_latest_labels, local_latest_details = docker_image_from_snapshot(docker_snapshot, image)
-            if local_latest_details is None:
+            if local_latest_details is None and not cached_only:
                 local_latest_labels, local_latest_details = docker_image_details(image)
             latest_label = label_version(local_latest_labels)
             latest_digest = comparable_image_digest(local_latest_details, image)
             arch = (details or {}).get("Architecture") or (local_latest_details or {}).get("Architecture") or "amd64"
             os_name = (details or {}).get("Os") or (local_latest_details or {}).get("Os") or "linux"
             if not active_update:
-                remote_label, remote_digest = self.cached_latest_image_info(
-                    image,
-                    arch,
-                    os_name,
-                    latest_digest,
-                    force_refresh=force_registry_refresh,
-                )
+                key = f"{image}|{os_name}|{arch}"
+                if not cached_only:
+                    remote_label, remote_digest = self.cached_latest_image_info(
+                        image, arch, os_name, latest_digest, force_refresh=force_registry_refresh,
+                    )
+                    registry_cache = load_json(self.registry_cache_file, {})
+                entry = registry_entry(registry_cache, key)
+                registry_status = registry_cache_status(entry, latest_digest, self.store.get_settings())
+                registry_checked_at = cache_timestamp(entry.get("refreshed_at")) or None
+                if cached_only:
+                    if not details or not local_latest_details:
+                        registry_status = "pending"
+                    remote_label, remote_digest = (entry.get("label"), entry.get("digest")) if (
+                        registry_status == "fresh"
+                    ) else (None, None)
+                if service_id == "patchdeck" and older_patchdeck_version(current_label, remote_label):
+                    # A local build may be ahead of the published channel. Never
+                    # offer the older release as an upgrade to bulk/MQTT clients.
+                    remote_label, remote_digest = current_label, current_digest
+                if remote_digest and current_repo_digest(details, image):
+                    if remote_digest != latest_digest:
+                        # A missing remote label does not describe the old local tag.
+                        latest_label = None
+                    latest_digest = remote_digest
                 if remote_label:
                     latest_label = remote_label
-                if remote_digest and current_repo_digest(details, image):
-                    latest_digest = remote_digest
 
         update_available = False
         if current_digest and latest_digest:
@@ -327,7 +368,12 @@ class UpdateEngine:
         elif current_label and latest_label:
             update_available = current_label != latest_label
         current_display = current_label or short_digest(current_digest)
-        latest_display = latest_version_display(current_label, latest_label, update_available)
+        latest_display = latest_label or short_digest(latest_digest)
+        if current_digest and current_digest == latest_digest:
+            latest_display = current_display or latest_display
+        elif update_available and latest_display == current_display:
+            # Rebuilds can carry an unchanged version label.
+            latest_display = short_digest(latest_digest)
         return ServiceStatus(
             service_id=service_id,
             id=service_id,
@@ -341,7 +387,11 @@ class UpdateEngine:
             latest_version=latest_display,
             current_digest=current_digest,
             latest_digest=latest_digest,
-            release_notes_url=self.release_notes_url(service.release_notes or service.metadata.get("release_notes"), latest_label),
+            registry_status=registry_status,
+            registry_checked_at=registry_checked_at,
+            release_notes_url=self.release_notes_url(
+                service.release_notes or service.metadata.get("release_notes"), latest_label, cached_only=cached_only,
+            ),
             update_available=update_available,
             update_enabled=service_update_enabled(service),
             update_in_progress=bool(active_update),
@@ -658,101 +708,50 @@ class UpdateEngine:
         known_local_digest: str | None = None,
         force_refresh: bool = False,
     ) -> tuple[str | None, str | None]:
-        with self._registry_cache_lock:
-            return self._cached_latest_image_info(
-                image,
-                arch,
-                os_name,
-                known_local_digest,
-                force_refresh,
-            )
-
-    def _cached_latest_image_info(
-        self,
-        image: str,
-        arch: str = "amd64",
-        os_name: str = "linux",
-        known_local_digest: str | None = None,
-        force_refresh: bool = False,
-    ) -> tuple[str | None, str | None]:
-        settings = effective_settings(self.store.get_settings())
-        cache = load_json(self.registry_cache_file, {})
         key = f"{image}|{os_name}|{arch}"
-        cached = cache.get(key) if isinstance(cache, dict) else None
-        today = time.strftime("%Y-%m-%d", time.localtime())
-        cached_digest = cached.get("digest") if isinstance(cached, dict) else None
-        try:
-            refreshed_at = int(cached.get("refreshed_at") or 0) if isinstance(cached, dict) else 0
-        except (TypeError, ValueError):
-            refreshed_at = 0
-        try:
-            failed_at = int(cached.get("failed_at") or 0) if isinstance(cached, dict) else 0
-        except (TypeError, ValueError):
-            failed_at = 0
-        cache_ttl_seconds = max(60, settings.update_interval_minutes * 60)
-        cache_is_fresh = bool(refreshed_at and int(time.time()) - refreshed_at < cache_ttl_seconds)
-        failure_is_fresh = bool(failed_at and int(time.time()) - failed_at < cache_ttl_seconds)
-        cache_matches_local = bool(known_local_digest and cached_digest == known_local_digest)
-        cache_mismatches_local = bool(known_local_digest and cached_digest and cached_digest != known_local_digest)
-        if isinstance(cached, dict) and cache_is_fresh and not cache_mismatches_local and not force_refresh:
-            return cached.get("label"), cached.get("digest")
-        # A registry outage must not make every dashboard request wait for the
-        # same failed network call. Retry at the normal refresh interval, or
-        # sooner when the local image changed. A manual refresh always retries.
-        failed_local_digest = cached.get("failed_local_digest") if isinstance(cached, dict) else None
-        if (
-            isinstance(cached, dict)
-            and failure_is_fresh
-            and failed_local_digest == known_local_digest
-            and not force_refresh
-        ):
-            return cached.get("label"), cached.get("digest")
+        with self._image_locks[hash(key) % len(self._image_locks)]:
+            cached = registry_entry(load_json(self.registry_cache_file, {}), key)
+            state = registry_cache_status(cached, known_local_digest, self.store.get_settings())
+            if not force_refresh and state == "fresh":
+                return cached.get("label"), cached.get("digest")
+            if not force_refresh and state == "unavailable":
+                return registry_fallback(cached, known_local_digest)
+            return self._refresh_registry_entry(image, arch, os_name, known_local_digest, key, cached, force_refresh)
+
+    def _refresh_registry_entry(
+        self, image: str, arch: str, os_name: str, known_local_digest: str | None,
+        key: str, cached: dict[str, Any], force_refresh: bool,
+    ) -> tuple[str | None, str | None]:
         if force_refresh:
             self.audit("registry_cache_force_refresh", image=image, arch=arch, os=os_name)
-        if cache_mismatches_local:
-            self.audit("registry_cache_stale", image=image, arch=arch, os=os_name, cached_digest=cached_digest, local_digest=known_local_digest)
         label, digest = latest_registry_version(image, self.audit, arch, os_name)
+        entry: dict[str, Any] = {"image": image, "arch": arch, "os": os_name}
         if label or digest:
+            entry.update({
+                "label": label, "digest": digest, "local_digest": known_local_digest,
+                "refresh_day": time.strftime("%Y-%m-%d", time.localtime()), "refreshed_at": int(time.time()),
+            })
+        else:
+            entry.update(cached)
+            entry.update({"failed_at": int(time.time()), "failed_local_digest": known_local_digest})
+        with self._registry_cache_lock:
+            cache = load_json(self.registry_cache_file, {})
             if not isinstance(cache, dict):
                 cache = {}
-            cache[key] = {
-                "image": image,
-                "arch": arch,
-                "os": os_name,
-                "label": label,
-                "digest": digest,
-                "refresh_day": today,
-                "refreshed_at": int(time.time()),
-            }
+            cache[key] = entry
             atomic_json(self.registry_cache_file, cache)
+        if label or digest:
             self.audit("registry_cache_refreshed", image=image, arch=arch, os=os_name, label=label, digest=digest)
             return label, digest
-        if not isinstance(cache, dict):
-            cache = {}
-        failure_entry = dict(cached) if isinstance(cached, dict) else {
-            "image": image,
-            "arch": arch,
-            "os": os_name,
-            "label": None,
-            "digest": None,
-        }
-        failure_entry["failed_at"] = int(time.time())
-        failure_entry["failed_local_digest"] = known_local_digest
-        cache[key] = failure_entry
-        atomic_json(self.registry_cache_file, cache)
         self.audit("registry_cache_refresh_failed", image=image, arch=arch, os=os_name)
-        if isinstance(cached, dict) and not cache_mismatches_local:
-            return cached.get("label"), cached.get("digest")
-        if cache_matches_local and isinstance(cached, dict):
-            return cached.get("label"), cached.get("digest")
-        return None, None
+        return registry_fallback(cached, known_local_digest)
 
-    def release_notes_url(self, source: str | None, version: str | None) -> str | None:
+    def release_notes_url(self, source: str | None, version: str | None, *, cached_only: bool = False) -> str | None:
         if not source:
             return None
         source = source.strip()
         if source == "homeassistant":
-            return self.homeassistant_release_notes_url(version) if version else None
+            return self.homeassistant_release_notes_url(version, cached_only=cached_only) if version else None
         if source.startswith(("https://", "http://")):
             if version:
                 return format_release_notes_url(source, version)
@@ -760,7 +759,7 @@ class UpdateEngine:
                 return source
         return None
 
-    def homeassistant_release_notes_url(self, version: str) -> str | None:
+    def homeassistant_release_notes_url(self, version: str, *, cached_only: bool = False) -> str | None:
         match = re.match(r"^(\d{4})\.(\d+)(?:\.\d+)?$", version)
         if not match:
             return None
@@ -769,9 +768,11 @@ class UpdateEngine:
         cache_key = f"homeassistant:{year}.{month}"
         cache = load_json(self.release_cache_file, {})
         cached = cache.get(cache_key) if isinstance(cache, dict) else None
-        if cached and int(time.time()) - int(cached.get("ts", 0)) < 7 * 24 * 3600:
+        if isinstance(cached, dict) and int(time.time()) - cache_timestamp(cached.get("ts")) < 7 * 24 * 3600:
             return cached.get("url")
         category_url = "https://www.home-assistant.io/blog/categories/release-notes/"
+        if cached_only:
+            return category_url
         url = category_url
         try:
             req = urllib.request.Request(category_url, headers={"User-Agent": "Mozilla/5.0 patchdeck/0.1"})
@@ -784,11 +785,63 @@ class UpdateEngine:
                 url = f"https://www.home-assistant.io{found.group('path')}"
         except Exception as exc:
             self.audit("release_notes_lookup_failed", kind="homeassistant", version=version, error=str(exc))
-        if not isinstance(cache, dict):
-            cache = {}
-        cache[cache_key] = {"ts": int(time.time()), "url": url}
-        atomic_json(self.release_cache_file, cache)
+        with self._registry_cache_lock:
+            cache = load_json(self.release_cache_file, {})
+            if not isinstance(cache, dict):
+                cache = {}
+            cache[cache_key] = {"ts": int(time.time()), "url": url}
+            atomic_json(self.release_cache_file, cache)
         return url
+
+    def sync_docker(self, *, automatic: bool = False) -> DockerSyncResult:
+        with self._docker_sync_lock:
+            result = sync_containers(self.store, automatic=automatic)
+            if result.added:
+                self._icons_pending.set()
+            self.audit("docker_sync", automatic=automatic, **result.model_dump())
+            return result
+
+    def _cache_import_icons(self) -> None:
+        # A cold icon cache must never hold up a bulk import or the next scan.
+        while not self._stop_event.is_set():
+            self._icons_pending.wait()
+            self._icons_pending.clear()
+            seen: set[str] = set()
+            for service in self.store.list_services():
+                if self._stop_event.is_set():
+                    return
+                slug = service.icon_slug
+                if not service.docker_managed or service.logo_url or not slug or slug in seen:
+                    continue
+                seen.add(slug)
+                try:
+                    cache_service_icon(service, self.state_dir)
+                except Exception as exc:
+                    self.audit("docker_icon_failed", service=service.id, error=str(exc))
+
+    def request_docker_sync(self) -> None:
+        self.docker_sync_status = {}
+        self._docker_sync_wakeup.set()
+
+    def _docker_sync_loop(self) -> None:
+        while not self._stop_event.is_set():
+            self._docker_sync_wakeup.clear()
+            if self.store.get_settings().docker_auto_sync:
+                try:
+                    # An in-progress recreation may temporarily omit a container.
+                    if self.queue_snapshot()["active"]:
+                        self._docker_sync_wakeup.wait(5)
+                        continue
+                    result = self.sync_docker(automatic=True)
+                    self.docker_sync_status = {"at": int(time.time()), "result": result.model_dump()}
+                    if result.removed_ids:
+                        removed = [ServiceStatus(service_id=sid) for sid in result.removed_ids]
+                        mqtt_publish_cleanup(self.effective_settings(), removed, self.audit)
+                except Exception as exc:
+                    self.docker_sync_status = {"at": int(time.time()), "failed": True}
+                    self.audit("docker_sync_failed", error=str(exc))
+            if not self._stop_event.is_set():
+                self._docker_sync_wakeup.wait(DOCKER_SYNC_INTERVAL)
 
     def start_background_tasks(self) -> None:
         self._stop_event.clear()
@@ -798,6 +851,8 @@ class UpdateEngine:
                 return
             self._mqtt_started = True
         threads = [
+            threading.Thread(target=self._cache_import_icons, daemon=True, name="patchdeck-icons"),
+            threading.Thread(target=self._docker_sync_loop, daemon=True, name="patchdeck-docker-sync"),
             threading.Thread(target=self._mqtt_publish_loop, daemon=True, name="patchdeck-mqtt-publish"),
             threading.Thread(target=self._mqtt_command_loop, daemon=True, name="patchdeck-mqtt-command"),
         ]
@@ -811,6 +866,8 @@ class UpdateEngine:
 
     def stop_background_tasks(self, join_timeout: float = 1.0) -> None:
         self._stop_event.set()
+        self._icons_pending.set()
+        self._docker_sync_wakeup.set()
         with self._queue_lock:
             self._queue_lock.notify_all()
         current = threading.current_thread()
@@ -937,7 +994,7 @@ class UpdateEngine:
 
 
 def service_container(service: ServiceConfig) -> str:
-    return service.container or service.metadata.get("container") or service.id
+    return service.container_name
 
 
 def service_image(service: ServiceConfig) -> str:
@@ -1393,7 +1450,7 @@ def label_version(labels: dict[str, str]) -> str | None:
 
 def docker_container_state(container: str) -> str:
     code, out = run_cmd([DOCKER_BIN, "inspect", container, "--format", "{{.State.Status}}"])
-    return out.strip() if code == 0 and out.strip() else "unbekannt"
+    return out.strip() if code == 0 and out.strip() else "unknown"
 
 
 def image_ref_parts(image: str) -> tuple[str, str, str]:
@@ -1418,9 +1475,54 @@ def image_ref_parts(image: str) -> tuple[str, str, str]:
     return registry, repo, tag
 
 
+def older_patchdeck_version(current: str | None, candidate: str | None) -> bool:
+    pattern = r"v?([0-9]+)\.([0-9]+)\.([0-9]+)"
+    installed = re.fullmatch(pattern, current or "")
+    remote = re.fullmatch(pattern, candidate or "")
+    if installed is None or remote is None:
+        return False
+    return tuple(map(int, remote.groups())) < tuple(map(int, installed.groups()))
+
+
+def cache_timestamp(value: Any) -> int:
+    try:
+        return int(value or 0)
+    except (ValueError, TypeError, OverflowError):
+        return 0
+
+
+def registry_entry(cache: Any, key: str) -> dict[str, Any]:
+    value = cache.get(key) if isinstance(cache, dict) else None
+    return value if isinstance(value, dict) else {}
+
+
+def registry_cache_status(
+    entry: dict[str, Any], local_digest: str | None, settings: Settings,
+) -> Literal["fresh", "pending", "unavailable"]:
+    now = int(time.time())
+    ttl = settings.update_interval_minutes * 60
+    failed = cache_timestamp(entry.get("failed_at"))
+    if failed and 0 <= now - failed < ttl and entry.get("failed_local_digest") == local_digest:
+        return "unavailable"
+    refreshed = cache_timestamp(entry.get("refreshed_at"))
+    # The registry digest can differ precisely because an update is available.
+    # Invalidate on a change to the observed local tag, not on a pending update.
+    previous_local = entry.get("local_digest", entry.get("digest"))
+    if refreshed and 0 <= now - refreshed < ttl and previous_local == local_digest:
+        return "fresh"
+    return "pending"
+
+
+def registry_fallback(entry: dict[str, Any], local_digest: str | None) -> tuple[str | None, str | None]:
+    if local_digest and entry.get("digest") != local_digest:
+        return None, None
+    return entry.get("label"), entry.get("digest")
+
+
 def registry_token(registry: str, repo: str, audit: Any) -> str | None:
     try:
-        if registry == "ghcr.io":
+        # LinuxServer's public registry challenges use the GHCR token service.
+        if registry in {"ghcr.io", "lscr.io"}:
             url = f"https://ghcr.io/token?service=ghcr.io&scope=repository:{repo}:pull"
         elif registry == "registry-1.docker.io":
             url = f"https://auth.docker.io/token?service=registry.docker.io&scope=repository:{repo}:pull"
@@ -1513,15 +1615,7 @@ def current_repo_digest(details: dict[str, Any] | None, image: str) -> str | Non
 def short_digest(digest: str | None) -> str | None:
     if not digest:
         return None
-    return digest.replace("sha256:", "sha256:")[:19]
-
-
-def latest_version_display(current_label: str | None, latest_label: str | None, update_available: bool) -> str | None:
-    if latest_label:
-        return latest_label
-    if current_label and not update_available:
-        return current_label
-    return "Unbekannt" if update_available else current_label
+    return digest[:19]
 
 
 def mqtt_enabled(settings: Settings) -> bool:
@@ -1613,8 +1707,6 @@ def mqtt_publish_discovery(
             "object_id": f"patchdeck_{sid}",
             "state_topic": f"{base_topic}/json",
             "latest_version_topic": f"{base_topic}/latest_version",
-            "command_topic": f"{base_topic}/command",
-            "payload_install": "install",
             "device_class": "firmware",
             "entity_category": "diagnostic",
             "display_precision": 0,
@@ -1624,6 +1716,8 @@ def mqtt_publish_discovery(
                 "manufacturer": "Patchdeck",
             },
         }
+        if s.update_enabled:
+            discovery_payload.update(command_topic=f"{base_topic}/command", payload_install="install")
         if settings.base_url:
             discovery_payload["configuration_url"] = settings.base_url
         if s.release_notes_url:

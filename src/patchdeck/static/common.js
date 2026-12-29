@@ -6,6 +6,19 @@ const api = (path, options = {}) => fetch(path, {
     'X-Patchdeck-Request': '1'
   }
 });
+// Keep the deadline active until the response body has been read as well.
+async function getJson(path, timeout = 8000, options = {}) {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeout);
+  try {
+    const response = await api(path, {...options, signal: controller.signal, cache: 'no-store'});
+    if (!response.ok) throw new Error(path + ' HTTP ' + response.status);
+    return await response.json();
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 const text = value => String(value ?? '');
 const esc = value => text(value).replace(/[&<>"']/g, char => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[char]));
 const staticAssetVersion = document.documentElement.dataset.assetVersion;
@@ -15,9 +28,7 @@ const I18N = {};
 
 async function loadTranslations(language) {
   if (I18N[language]) return;
-  const response = await fetch(staticAssetUrl('/static/i18n/' + encodeURIComponent(language) + '.json'), {cache: 'no-cache'});
-  if (!response.ok) throw new Error('Translation file not found: ' + language);
-  I18N[language] = await response.json();
+  I18N[language] = await getJson(staticAssetUrl('/static/i18n/' + encodeURIComponent(language) + '.json'), 5000);
 }
 
 async function selectLanguage(language) {
@@ -41,6 +52,7 @@ function tr(key, fallback = key) {
 
 function applyI18n() {
   document.documentElement.lang = currentLanguage;
+  document.querySelectorAll('[data-i18n-placeholder]').forEach(node => node.placeholder = tr(node.dataset.i18nPlaceholder, node.placeholder));
   document.querySelectorAll('[data-i18n]').forEach(node => node.textContent = tr(node.dataset.i18n, node.textContent));
   document.querySelectorAll('[data-i18n-title]').forEach(node => node.title = tr(node.dataset.i18nTitle, node.title));
   document.querySelectorAll('[data-i18n-aria-label]').forEach(node => node.setAttribute('aria-label', tr(node.dataset.i18nAriaLabel, node.getAttribute('aria-label'))));
@@ -78,52 +90,9 @@ function serviceCountText(count) {
 }
 
 async function getServices() {
-  const services = await (await api('/api/services')).json();
-  document.querySelector('#summary-services').textContent = serviceCountText(services.length);
+  const services = await getJson('/api/services');
+  if (!Array.isArray(services)) throw new Error('Invalid services');
   return services;
-}
-
-async function refreshAllServices() {
-  showActionFeedback('');
-  const badge = document.querySelector('#refresh-status');
-  if (badge) {
-    badge.disabled = true;
-    badge.classList.add('spin-icon');
-    badge.innerHTML = '<i data-lucide="refresh-cw" aria-hidden="true"></i><span>' + esc(tr('refreshRunning')) + '</span>';
-    refreshIcons();
-  }
-  try {
-    const response = await api('/api/status?refresh=true');
-    if (!response.ok) throw new Error('Could not refresh service status');
-    const statuses = await response.json();
-    document.querySelector('#summary-services').textContent = serviceCountText(statuses.length);
-    if (typeof renderServiceCards === 'function') {
-      let queue = typeof homeQueue === 'undefined' ? null : homeQueue;
-      try {
-        const queueResponse = await api('/api/update-queue');
-        if (queueResponse.ok) queue = await queueResponse.json();
-      } catch {
-        // Keep the last known queue state if the update endpoint is restarting.
-      }
-      if (typeof applyHomeSnapshot === 'function') {
-        applyHomeSnapshot(statuses, queue, true);
-      } else {
-        updateAllButton(statuses, queue);
-        renderServiceCards(statuses, queue);
-        refreshIcons();
-      }
-    }
-  } catch (error) {
-    showActionFeedback(tr('statusLoadFailed'));
-    console.error('Patchdeck refresh failed', error);
-  } finally {
-    if (badge) {
-      badge.disabled = false;
-      badge.classList.remove('spin-icon');
-      badge.innerHTML = '<i data-lucide="refresh-cw" aria-hidden="true"></i><span>' + esc(tr('refreshUpdates')) + '</span>';
-      refreshIcons();
-    }
-  }
 }
 
 function showActionFeedback(message) {
@@ -135,7 +104,7 @@ function showActionFeedback(message) {
 
 async function loadLanguagePreference(settings) {
   try {
-    settings = settings || await (await api('/api/settings')).json();
+    settings = settings || await getJson('/api/settings', 4000);
     applyTheme(settings.theme);
     await selectLanguage(settings.language || 'en');
     applyI18n();
@@ -146,7 +115,8 @@ async function loadLanguagePreference(settings) {
 }
 
 function logoHtml(service) {
-  const iconSlug = service.icon_slug ? encodeURIComponent(service.icon_slug) : '';
+  const slug = service.icon_slug === 'linuxserver' && (service.service_id || service.id) === 'grocy' ? 'grocy' : service.icon_slug;
+  const iconSlug = slug ? encodeURIComponent(slug) : '';
   const iconUrl = service.logo_url || (iconSlug ? '/api/icons/lookup/' + iconSlug : '');
   if (iconUrl) {
     return '<span class="logo service-icon"><img class="service-icon-image" src="' + esc(iconUrl) + '" alt="" loading="lazy" referrerpolicy="no-referrer"></span>';
@@ -167,11 +137,21 @@ function saveButton(action, labelKey = 'save') {
   return '<button type="button" class="save-button" data-action="' + esc(action) + '"><i data-lucide="' + icon + '" aria-hidden="true"></i><span>' + esc(tr(labelKey)) + '</span></button>';
 }
 
+function setButtonBusy(button, busy) {
+  button.disabled = busy;
+  button.classList.toggle('spin-icon', busy);
+  if (busy) button.setAttribute('aria-busy', 'true');
+  else button.removeAttribute('aria-busy');
+}
+
 async function dispatchAction(target) {
   const serviceId = target.dataset.serviceId || '';
   switch (target.dataset.action) {
     case 'run-all-updates': await runAllUpdates(); break;
     case 'refresh-all-services': await refreshAllServices(); break;
+    case 'retry-load': await loadHome({preserveOrder: true}); break;
+    case 'clear-filters': clearFilters(); break;
+    case 'check-service': await checkService(serviceId); break;
     case 'run-update': await runUpdate(serviceId); break;
     case 'create-service': await createService(); break;
     case 'retry-save': retrySave(target.closest('.autosave-status')); break;
@@ -180,8 +160,9 @@ async function dispatchAction(target) {
     case 'undo-delete-service': await undoDeleteService(serviceId); break;
     case 'refresh-service': await refreshService(serviceId); break;
     case 'preview-release-notes': previewReleaseNotes(target.dataset.selector || ''); break;
-    case 'scan-docker': await loadDockerCandidates(); break;
-    case 'import-candidate': await importCandidate(serviceId); break;
+    case 'scan-docker':
+    case 'import-all':
+    case 'import-candidate': await dockerAction(target); break;
     default: return;
   }
 }
@@ -189,8 +170,10 @@ async function dispatchAction(target) {
 document.addEventListener('click', event => {
   const target = event.target instanceof Element ? event.target.closest('[data-action]') : null;
   if (!target || target.matches(':disabled')) return;
+  const pending = ['refresh-service', 'create-service', 'retry-load'].includes(target.dataset.action);
+  if (pending) setButtonBusy(target, true);
   dispatchAction(target).catch(error => {
     showActionFeedback(tr('actionFailed'));
     console.error('Patchdeck action failed', error);
-  });
+  }).finally(() => { if (pending) setButtonBusy(target, false); });
 });

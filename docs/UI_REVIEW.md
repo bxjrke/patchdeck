@@ -1,5 +1,25 @@
 # UI review — Patchdeck 0.6.2
 
+## Docker import and motion in 0.7.1
+
+The Impeccable review separated the one-time import from the persistent switch. The controls stack on phones and sit side by side on wide screens. The switch describes removal as well as addition, and the result shows the time and both counts. In a disposable instance, Chromium and WebKit exercised individual import, bulk import, repeated import, switching sync on and off, persistence and replacement of a deleted container.
+
+The refresh action previously rotated an asymmetric arrow. All waiting rings now use a square CSS box and the same centered rotation. The dashboard check verifies the center, hides the static arrow while busy and checks the reduced-motion preference in both engines.
+
+## Dashboard follow-up for 0.7.0
+
+The dashboard now compares versions in aligned columns on desktop and compact rows on phones. Container details, the last run, and individual checks are available from the disclosure in each row. The overview keeps the last snapshot on screen if a refresh fails.
+
+Run the new checks against a freshly started disposable demo before running the simulated installs in `check-ui.cjs`. They require both Chromium and WebKit.
+
+```bash
+NODE_PATH=/tmp/patchdeck-ui-tools/node_modules node scripts/check-dashboard.cjs http://127.0.0.1:8767
+```
+
+The checks cover initial failure and retry, scoped bulk actions, a single-service check, a failed refresh, queue loss and recovery, and a delayed registry with 54 services. Browser emulation does not establish whether an individual iPhone will reproduce a Safari renderer restart.
+
+## Original review
+
 Reviewed on 2026-10-20 using `apple-design`, `mobile-native`, and the requested
 `apple-hig` catalogue. The catalogue points to the full
 [HIG skill bundle](https://github.com/raintree-technology/hig-doctor), inspected at

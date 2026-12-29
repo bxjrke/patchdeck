@@ -16,7 +16,7 @@ from fastapi.staticfiles import StaticFiles
 
 from . import __version__
 from .assets import PATCHDECK_LOGO_URL
-from .models import ServiceConfig, ServiceStatus, Settings, SettingsPatch, UpdateAllRequest
+from .models import DockerSyncResult, ServiceConfig, ServiceStatus, Settings, SettingsPatch, UpdateAllRequest
 
 
 def create_demo_app() -> FastAPI:
@@ -159,6 +159,13 @@ def create_demo_app() -> FastAPI:
                 ))
             return sorted(result, key=lambda item: (not item.update_available, item.name or ""))
 
+    @app.get("/api/services/{service_id}/status")
+    def check_service(service_id: str) -> ServiceStatus:
+        for service in statuses():
+            if service.service_id == service_id:
+                return service
+        raise HTTPException(404, "Service not found")
+
     def enqueue(service_id: str) -> dict[str, Any]:
         with lock:
             service = services.get(service_id)
@@ -195,6 +202,14 @@ def create_demo_app() -> FastAPI:
     @app.get("/api/import/docker")
     def candidates() -> list[dict[str, Any]]:
         return []
+
+    @app.post("/api/import/docker/all")
+    def import_all() -> DockerSyncResult:
+        return DockerSyncResult()
+
+    @app.get("/api/import/docker/status")
+    def docker_sync_status() -> dict[str, Any]:
+        return {"at": int(time.time()), "result": DockerSyncResult().model_dump()}
 
     @app.post("/api/services/{service_id}/refresh")
     def refresh(service_id: str) -> ServiceConfig:

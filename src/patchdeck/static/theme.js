@@ -3,6 +3,7 @@
   const system = matchMedia('(prefers-color-scheme: dark)');
   let selected = 'system';
   function updateChrome() {
+    document.documentElement.dataset.theme = selected === 'system' ? (system.matches ? 'dark' : 'light') : selected;
     const dark = selected === 'dark' || (selected === 'system' && system.matches);
     document.querySelectorAll('meta[name="theme-color"]').forEach(meta => {
       meta.content = selected === 'system'
@@ -12,7 +13,6 @@
   }
   function apply(theme) {
     selected = ['light', 'dark', 'system'].includes(theme) ? theme : 'system';
-    document.documentElement.dataset.theme = selected;
     try { localStorage.setItem('patchdeck-theme', selected); } catch { /* Storage is optional. */ }
     updateChrome();
   }

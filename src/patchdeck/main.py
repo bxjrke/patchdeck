@@ -152,17 +152,9 @@ def page_html(active: str) -> str:
   <a class="skip-link" href="#content" data-i18n="skipToContent">Skip to content</a>
   <main class="shell">
     <header class="topbar">
-      <div class="brand">
-        <p class="eyebrow" data-i18n="tagline">Homelab Update Control</p>
-        <div class="brand-row">
-          <a class="title-link" href="/" aria-label="Patchdeck home" data-i18n-aria-label="patchdeckHome"><h1>Patchdeck</h1></a>
-          <a class="settings-link icon-button" href="{nav_href}" data-i18n-aria-label="{nav_key}" aria-label="{nav_label}"><i data-lucide="{nav_icon}" aria-hidden="true"></i><span data-i18n="{nav_key}">{nav_label}</span></a>
-        </div>
-      </div>
-      <div class="summary" aria-label="Service overview actions" data-i18n-aria-label="serviceOverviewActions" {"hidden" if active == "settings" else ""}>
-        <span id="summary-services" class="summary-pill">0 services</span>
-        <button type="button" id="update-all" class="badge badge-action update summary-action" data-action="run-all-updates" hidden><i data-lucide="list-restart" aria-hidden="true"></i><span></span></button>
-        <button type="button" id="refresh-status" class="badge badge-action neutral summary-action" data-action="refresh-all-services" title="Refresh"><i data-lucide="refresh-cw" aria-hidden="true"></i><span data-i18n="refreshUpdates">Refresh</span></button>
+      <div class="brand-row">
+        <a class="title-link" href="/" aria-label="Patchdeck home" data-i18n-aria-label="patchdeckHome"><h1>Patchdeck</h1></a>
+        <a class="settings-link icon-button" href="{nav_href}" data-i18n-aria-label="{nav_key}" aria-label="{nav_label}"><i data-lucide="{nav_icon}" aria-hidden="true"></i><span data-i18n="{nav_key}">{nav_label}</span></a>
       </div>
       <div id="home-feedback" class="feedback" role="status" aria-live="polite" hidden></div>
     </header>
@@ -179,25 +171,62 @@ def page_html(active: str) -> str:
 
 HOME_VIEW = '''
     <section id="home-view">
-      <div id="services" class="stack notice" aria-busy="true" data-i18n="loadingServices">Loading services...</div>
+      <div class="summary">
+        <div class="page-intro">
+          <h2 data-i18n="overview">Overview</h2>
+          <p id="snapshot-info" role="status"><span id="summary-services" data-i18n="loadingServices">Loading services…</span><span id="snapshot-time"></span></p>
+        </div>
+        <div class="summary-actions" role="group" aria-label="Service overview actions" data-i18n-aria-label="serviceOverviewActions">
+          <button type="button" id="refresh-status" class="secondary badge-action" data-action="refresh-all-services" disabled><i data-lucide="refresh-cw" aria-hidden="true"></i><span data-i18n="refreshUpdates">Check for updates</span></button>
+          <button type="button" id="update-all" class="badge-action" data-action="run-all-updates" hidden></button>
+        </div>
+      </div>
+      <div id="load-warning" class="feedback" role="alert" hidden>
+        <p></p><button class="secondary" type="button" data-action="retry-load" data-i18n="retry">Try again</button>
+      </div>
+      <p class="feedback" id="queue-warning" role="status" data-i18n="queueFailed" hidden>Update queue unavailable. Installation paused until reconnected.</p>
+      <div class="service-toolbar" hidden>
+        <div class="filters" role="group" aria-label="Filter services" data-i18n-aria-label="filterServices">
+          <button type="button" data-filter="all" aria-pressed="true"><span data-i18n="allServices">All</span><span class="count"></span></button>
+          <button type="button" data-filter="updates" aria-pressed="false"><span data-i18n="updates">Updates</span><span class="count"></span></button>
+          <button type="button" data-filter="issues" aria-pressed="false"><span data-i18n="issues">Issues</span><span class="count"></span></button>
+        </div>
+        <label class="search"><i data-lucide="search" aria-hidden="true"></i><input id="service-search" type="search" aria-label="Search services" data-i18n-aria-label="searchServices" data-i18n-placeholder="searchServices" placeholder="Search services" autocomplete="off"></label>
+      </div>
+      <div class="service-list">
+        <div class="columns" hidden aria-hidden="true">
+          <span data-i18n="serviceHeading">Service</span>
+          <span data-i18n="installed">Installed</span>
+          <span data-i18n="available">Available</span>
+          <span data-i18n="status">Status</span>
+        </div>
+        <div id="services" aria-busy="true">
+          <div class="skeleton" aria-hidden="true"><div></div><div></div><div></div></div>
+        </div>
+        <div id="no-results" class="empty-state" hidden>
+          <p role="status" data-i18n="noResults">No matching services.</p>
+          <button type="button" class="secondary" data-action="clear-filters" data-i18n="clearFilters">Clear filters</button>
+        </div>
+      </div>
     </section>
 '''
 
 
 SETTINGS_VIEW = '''
-    <section id="settings-view">
+    <section id="settings-view" aria-busy="true" inert>
       <div class="page-intro"><h2 data-i18n="settings">Settings</h2><p data-i18n="settingsIntro">Manage your services and preferences. Changes are saved automatically.</p></div>
-      <section class="card compact-card">
+      <section class="card">
         <div class="card-head">
           <div class="identity">
             <div class="logo placeholder" aria-hidden="true"><i data-lucide="sliders-horizontal"></i></div>
             <h2 data-i18n="settingsGeneral">General</h2>
           </div>
         </div>
-        <div class="grid settings-grid">
+        <div class="grid settings-grid general-fields">
           <label><span data-i18n="updateInterval">Update check interval</span><span class="input-suffix"><input id="update-interval" type="number" min="1" max="10080" required inputmode="numeric"><span>min</span></span></label>
           <label><span data-i18n="baseUrl">Base URL</span><input id="base-url" type="url" inputmode="url" autocapitalize="none" spellcheck="false" placeholder="https://patchdeck.example"></label>
           <label><span data-i18n="language">Language</span><select id="language"><option value="en">English</option><option value="de">Deutsch</option></select></label>
+          <label><span data-i18n="theme">Color scheme</span><select id="theme"><option value="system" data-i18n="themeSystem">System</option><option value="dark" data-i18n="themeDark">Dark</option><option value="light" data-i18n="themeLight">Light</option></select></label>
         </div>
         <div id="settings-save-status" class="autosave-status" role="status" aria-live="polite" hidden></div>
       </section>
@@ -221,16 +250,32 @@ SETTINGS_VIEW = '''
         </div>
       </section>
 
-      <section class="card">
+      <section class="card" id="docker-import">
         <div class="card-head">
           <div class="identity">
-            <div class="logo placeholder" aria-hidden="true"><i data-lucide="palette"></i></div>
-            <h2 data-i18n="display">Display</h2>
+            <div class="logo placeholder" aria-hidden="true"><i data-lucide="container"></i></div>
+            <h2 data-i18n="dockerImport">Docker Import</h2>
           </div>
         </div>
-        <div class="grid settings-grid">
-          <label><span data-i18n="theme">Color scheme</span><select id="theme"><option value="system" data-i18n="themeSystem">System</option><option value="dark" data-i18n="themeDark">Dark</option><option value="light" data-i18n="themeLight">Light</option></select></label>
+        <div class="docker-options">
+          <div>
+            <p data-i18n="dockerImportIntro">Add running and stopped containers at once. Bulk import keeps updates disabled for new services.</p>
+            <div class="actions">
+              <button type="button" data-action="import-all"><i data-lucide="plus" aria-hidden="true"></i><span data-i18n="dockerAddAll">Add all</span></button>
+              <button type="button" class="secondary" data-action="scan-docker" aria-controls="docker-candidates" aria-expanded="false"><i data-lucide="scan-line" aria-hidden="true"></i><span data-i18n="scanDocker">Choose individually</span></button>
+            </div>
+            <p id="docker-result" role="status" hidden></p>
+          </div>
+          <div>
+            <label class="toggle-row docker-toggle">
+              <span id="docker-toggle-label" data-i18n="dockerAutoSync">Keep services in sync</span>
+              <input id="docker-auto-sync" type="checkbox" role="switch" aria-labelledby="docker-toggle-label" aria-describedby="docker-sync-help">
+            </label>
+            <p id="docker-sync-help" data-i18n="dockerSyncHelp">Patchdeck checks now and every 5 minutes. It adds new containers and removes services from the list when their containers are deleted.</p>
+            <p id="docker-sync-status" role="status" hidden></p>
+          </div>
         </div>
+        <div id="docker-candidates" class="notice import-list" hidden></div>
       </section>
 
       <section class="card">
@@ -240,12 +285,14 @@ SETTINGS_VIEW = '''
             <h2 data-i18n="services">Services</h2>
           </div>
         </div>
+        <div class="settings-links"><a href="#docker-import"><i data-lucide="container" aria-hidden="true"></i><span data-i18n="dockerImport">Docker import</span></a><a href="#new-service"><i data-lucide="plus" aria-hidden="true"></i><span data-i18n="createService">Create service</span></a></div>
         <p class="section-help" data-i18n="serviceRemovalHelp">Removing a service only removes its Patchdeck configuration. The container keeps running.</p>
+        <p class="section-help" id="docker-excluded" data-i18n="dockerExcluded" hidden>Manually removed services stay excluded from automatic sync.</p>
         <div id="service-undo" class="undo-list" aria-live="polite"></div>
-        <div id="service-settings" class="details-stack notice">Loading services...</div>
+        <div id="service-settings" class="details-stack notice" data-i18n="loadingServices">Loading services...</div>
       </section>
 
-      <section class="card">
+      <section class="card" id="new-service">
         <div class="card-head">
           <div class="identity">
             <div class="logo placeholder" aria-hidden="true"><i data-lucide="plus"></i></div>
@@ -262,18 +309,6 @@ SETTINGS_VIEW = '''
           <div class="field-help wide"><span data-i18n="iconHelpTitle">Icons</span><strong data-i18n="iconHelp">Patchdeck detects icons from container and image automatically and stores found files locally. Set an icon path when you want to override it.</strong></div>
         </div>
         <div class="actions" data-save-action="create-service"></div>
-      </section>
-
-      <section class="card">
-        <div class="card-head">
-          <div class="identity">
-            <div class="logo placeholder" aria-hidden="true"><i data-lucide="container"></i></div>
-            <h2 data-i18n="dockerImport">Docker Import</h2>
-          </div>
-        </div>
-        <p data-i18n="dockerImportIntro">The scan is always available manually. Patchdeck only reads containers, images, and Compose labels, and creates a service only after you click Import.</p>
-        <div class="actions compact"><button type="button" data-action="scan-docker"><i data-lucide="scan-line" aria-hidden="true"></i><span data-i18n="scanDocker">Scan Docker</span></button></div>
-        <div id="docker-candidates" class="notice import-list" data-i18n="dockerScanStart">Start a Docker scan to import containers.</div>
       </section>
     </section>
 '''

@@ -13,15 +13,20 @@ async function loadSettingsPage() {
   renderSaveButtons();
   wireAutosaveSettings();
   settingsLoaded = true;
+  dockerToggle.addEventListener('change', saveDockerSync);
+  monitorDockerSync();
+  const view = document.querySelector('#settings-view');
+  view.removeAttribute('aria-busy');
+  view.removeAttribute('inert');
   refreshIcons();
 }
 
 async function loadSettings() {
-  const data = await (await api('/api/settings')).json();
+  const data = await getJson('/api/settings');
   applyTheme(data.theme);
+  dockerToggle.checked = Boolean(data.docker_auto_sync);
   await selectLanguage(data.language || 'en');
   applyI18n();
-  await getServices();
   document.querySelector('#update-interval').value = data.update_interval_minutes;
   document.querySelector('#language').value = currentLanguage;
   document.querySelector('#mqtt-enabled').checked = Boolean(data.mqtt_enabled);
@@ -49,7 +54,10 @@ function wireAutosaveSettings() {
     updateMqttVisibility();
     renderSaveButtons();
     renderDeletedServices();
-    loadServiceSettings();
+    closeDockerCandidates();
+    dockerResult.hidden = true;
+    monitorDockerSync();
+    loadServiceSettings().catch(() => showActionFeedback(tr('statusLoadFailed')));
     saveSettingsSoon(0, event.target);
   });
   document.querySelector('#theme').addEventListener('change', event => {
@@ -191,15 +199,33 @@ async function saveSettings(version = settingsSaveVersion) {
   }
 }
 
-async function loadServiceSettings() {
+async function loadServiceSettings(preserveEdits = false) {
   const services = await getServices();
   const target = document.querySelector('#service-settings');
+  target.removeAttribute('data-i18n');
   if (!services.length) {
     target.textContent = tr('noServices');
     return;
   }
   target.classList.remove('notice');
-  target.innerHTML = services.map(service => serviceDetails(service)).join('');
+  const existing = new Map([...target.querySelectorAll('.service-config')].map(row => [row.dataset.serviceConfig, row]));
+  if (!existing.size) target.replaceChildren();
+  services.forEach((service, index) => {
+    let row = existing.get(service.id);
+    existing.delete(service.id);
+    const markup = serviceDetails(service);
+    const editing = row && (row.querySelector('[aria-expanded="true"]') || row.contains(document.activeElement));
+    if (!row || !preserveEdits || (!editing && row.renderedMarkup !== markup)) {
+      const template = document.createElement('template');
+      template.innerHTML = markup;
+      const next = template.content.firstElementChild;
+      next.renderedMarkup = markup;
+      row?.replaceWith(next);
+      row = next;
+    }
+    if (target.children[index] !== row) target.insertBefore(row, target.children[index] || null);
+  });
+  for (const row of existing.values()) row.remove();
   wireServiceAutosave();
   refreshIcons();
 }
@@ -262,7 +288,6 @@ function readServicePayload(id, prefix, existingId) {
     id: existingId || document.querySelector('#service-id').value.trim(),
     name: document.querySelector(prefix + 'name-' + id).value.trim(),
     adapter: 'docker',
-    enabled: true,
     update_policy: document.querySelector(prefix + 'update-action-' + id).checked ? 'manual' : 'disabled',
     update_enabled: document.querySelector(prefix + 'update-action-' + id).checked,
     container: document.querySelector(prefix + 'container-' + id).value.trim(),
@@ -300,6 +325,8 @@ const serviceSaveFields = {};
 
 function wireServiceAutosave() {
   document.querySelectorAll('.service-config').forEach(section => {
+    if (section.dataset.wired) return;
+    section.dataset.wired = 'true';
     const id = section.dataset.serviceConfig;
     section.querySelectorAll('input').forEach(node => {
       node.addEventListener('input', event => saveExistingServiceSoon(id, 500, event.target));
@@ -396,6 +423,7 @@ async function deleteService(id) {
     deletedServices.set(id, snapshot);
     renderDeletedServices();
     await loadServiceSettings();
+    if (!dockerCandidates.hidden) closeDockerCandidates();
     document.querySelector('[data-action="undo-delete-service"][data-service-id="' + CSS.escape(id) + '"]').focus();
   } finally {
     removingServices.delete(id);
@@ -439,19 +467,126 @@ async function undoDeleteService(id) {
   }
 }
 
+const dockerToggle = document.querySelector('#docker-auto-sync');
+const dockerCandidates = document.querySelector('#docker-candidates');
+const dockerResult = document.querySelector('#docker-result');
+const dockerStatus = document.querySelector('#docker-sync-status');
+const dockerScan = document.querySelector('[data-action="scan-docker"]');
+let syncTimer;
+let syncGeneration = 0;
+let lastSync;
+
+function dockerMessage(target, message, error = false) {
+  target.hidden = !message;
+  target.toggleAttribute('data-error', error);
+  target.textContent = message;
+}
+
+function dockerSummary(result) {
+  if (!result.total) return tr('noContainers');
+  if (!result.added && !result.excluded) return tr('dockerNoChanges');
+  return tr('dockerAdded').replace('{added}', result.added).replace('{total}', result.total);
+}
+
+async function saveDockerSync() {
+  clearTimeout(syncTimer);
+  ++syncGeneration;
+  dockerToggle.disabled = true;
+  dockerResult.hidden = true;
+  try {
+    const saved = await getJson('/api/settings', 8000, {
+      method: 'PATCH', body: JSON.stringify({docker_auto_sync: dockerToggle.checked}),
+    });
+    dockerToggle.checked = saved.docker_auto_sync;
+    lastSync = null;
+    closeDockerCandidates();
+    monitorDockerSync(true);
+  } catch {
+    dockerToggle.checked = !dockerToggle.checked;
+    dockerMessage(dockerResult, tr('dockerSaveFailed'), true);
+    monitorDockerSync();
+  } finally {
+    dockerToggle.disabled = false;
+  }
+}
+
+async function monitorDockerSync(justEnabled = false) {
+  clearTimeout(syncTimer);
+  const generation = ++syncGeneration;
+  document.querySelector('#docker-excluded').hidden = !dockerToggle.checked;
+  dockerStatus.hidden = !dockerToggle.checked;
+  if (!dockerToggle.checked) return;
+  let delay = 30000;
+  try {
+    const status = await getJson('/api/import/docker/status');
+    if (generation !== syncGeneration) return;
+    if (!status.at) {
+      delay = 1000;
+      dockerStatus.innerHTML = '<span class="sync-pending"><span class="spinner" aria-hidden="true"></span>' + esc(tr('dockerSyncWaiting')) + '</span>';
+    } else if (status.failed) {
+      dockerMessage(dockerStatus, tr('dockerSyncFailed'), true);
+    } else {
+      const time = new Date(status.at * 1000).toLocaleTimeString(currentLanguage, {hour: '2-digit', minute: '2-digit'});
+      const result = status.result;
+      const summary = tr('dockerSyncCounts').replace('{added}', result.added).replace('{removed}', result.removed);
+      dockerMessage(dockerStatus, tr('dockerSyncAt').replace('{time}', time) + ' · ' + summary);
+      if (justEnabled || (lastSync !== status.at && (result.added || result.refreshed || result.removed))) {
+        await loadServiceSettings(true);
+      }
+      lastSync = status.at;
+      justEnabled = false;
+    }
+  } catch {
+    if (generation === syncGeneration) dockerMessage(dockerStatus, tr('dockerScanFailed'), true);
+  }
+  if (generation === syncGeneration) syncTimer = setTimeout(() => monitorDockerSync(justEnabled), delay);
+}
+
+function closeDockerCandidates() {
+  dockerCandidates.hidden = true;
+  dockerCandidates.replaceChildren();
+  dockerScan.setAttribute('aria-expanded', 'false');
+  dockerScan.querySelector('span').textContent = tr('scanDocker');
+}
+
+async function dockerAction(button) {
+  dockerResult.hidden = true;
+  if (button === dockerScan && !dockerCandidates.hidden) return closeDockerCandidates();
+  const controls = [...document.querySelectorAll('#docker-import button:enabled, #docker-import input:enabled')];
+  for (const control of controls) control.disabled = true;
+  setButtonBusy(button, true);
+  try {
+    if (button === dockerScan) {
+      await loadDockerCandidates();
+    } else if (button.dataset.action === 'import-all') {
+      const result = await getJson('/api/import/docker/all', 20000, {method: 'POST'});
+      closeDockerCandidates();
+      dockerMessage(dockerResult, dockerSummary(result));
+      await loadServiceSettings(true);
+    } else {
+      await getJson('/api/import/docker/' + encodeURIComponent(button.dataset.serviceId), 45000, {method: 'POST'});
+      await Promise.all([loadServiceSettings(true), loadDockerCandidates()]);
+    }
+  } catch {
+    dockerMessage(dockerResult, tr('dockerScanFailed'), true);
+  } finally {
+    setButtonBusy(button, false);
+    for (const control of controls) control.disabled = false;
+  }
+}
+
 async function loadDockerCandidates() {
-  const target = document.querySelector('#docker-candidates');
-  target.textContent = tr('dockerScanning');
-  const response = await api('/api/import/docker');
-  if (!response.ok) {
-    target.textContent = (await response.json()).detail || tr('dockerScanFailed');
-    return;
-  }
-  const candidates = await response.json();
+  const target = dockerCandidates;
+  const candidates = await getJson('/api/import/docker', 15000);
   if (!candidates.length) {
-    target.textContent = tr('noContainers');
+    closeDockerCandidates();
+    dockerMessage(dockerResult, tr('noContainers'));
     return;
   }
+  target.hidden = false;
+  dockerScan.setAttribute('aria-expanded', 'true');
+  dockerScan.querySelector('span').textContent = tr('dockerClose');
+  candidates.sort((a, b) => Number(a.already_configured) - Number(b.already_configured));
   target.innerHTML = candidates.map(candidate =>
     '<div class="candidate">' +
       '<div><span>' + esc(tr('container')) + '</span><strong>' + esc(candidate.name) + '</strong><code>' + esc(candidate.id) + '</code></div>' +
@@ -463,13 +598,12 @@ async function loadDockerCandidates() {
   refreshIcons();
 }
 
-async function importCandidate(id) {
-  const response = await api('/api/import/docker/' + encodeURIComponent(id), {method: 'POST'});
-  if (!response.ok) throw new Error('Could not import service');
-  await Promise.all([loadServiceSettings(), loadDockerCandidates()]);
-}
-
 loadSettingsPage().catch(error => {
-  showActionFeedback(tr('statusLoadFailed'));
+  document.querySelector('#settings-view').hidden = true;
+  showActionFeedback(tr('settingsFailed', 'Could not load settings. Reload the page to try again.'));
+  const retry = document.createElement('a');
+  retry.href = '/settings';
+  retry.textContent = tr('retry', 'Try again');
+  document.querySelector('#home-feedback').append(' ', retry);
   console.error('Patchdeck settings failed', error);
 });

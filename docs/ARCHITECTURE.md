@@ -24,7 +24,7 @@ One Patchdeck instance owns one Docker daemon and one data directory. Running se
 | `models.py` | Validated API and persistence contracts | I/O |
 | `store.py` | Atomic JSON persistence and migrations | Docker, MQTT, HTTP |
 | `update_engine.py` | Status orchestration, serialized update queue, lifecycle | HTML and route definitions |
-| `docker_import.py` | Docker discovery and configuration suggestions | Persistent state |
+| `docker_import.py` | Docker discovery, identity matching and service reconciliation | File formats, scheduling |
 | `icon_cache.py` | Local icon acquisition and caching | API routing |
 | `static/*.js` and `static/app.css` | Browser behavior and presentation | Server-side state |
 
@@ -48,6 +48,20 @@ The FastAPI application stores one `AppRuntime` on `app.state`. Routes receive i
 3. It never contacts Docker or a registry.
 
 Runtime status is a separate `GET /api/status` operation. Keeping these flows separate prevents a settings page request from unexpectedly performing slow network I/O.
+
+### Docker service inventory
+
+`GET /api/import/docker` previews running and stopped containers. `POST /api/import/docker/all` adds missing services in one store transaction. Container names and IDs establish identity across Compose projects. Slug collisions receive unique service IDs. A dedicated worker fills the icon cache after import.
+
+`PATCH /api/settings` accepts `docker_auto_sync`. Enabling it wakes the background worker. `GET /api/import/docker/status` returns the last attempt and counts. Automatic scans repeat every five minutes and defer while a Patchdeck update is active. The worker validates the Docker response before editing anything, rechecks the switch under the store lock, and saves a recovery snapshot before pruning. Unavailable Docker leaves the list intact. The queue response includes a service revision so open dashboards can refresh after list changes.
+
+### Dashboard status
+
+The browser starts with `GET /api/status?cached=true`. This reads a Docker socket snapshot and local caches without starting Docker CLI processes or making external requests. The queue loads independently. Installation controls stay disabled until a valid queue snapshot arrives.
+
+When a service needs a check, the browser keeps the local rows visible while `GET /api/status` resolves outstanding checks. An explicit `?refresh=true` bypasses the registry cache. `GET /api/services/{service_id}/status?refresh=true` checks one enabled service and returns a single status object. This is separate from the configuration-changing Docker metadata refresh.
+
+The optional `registry_status` field distinguishes `fresh`, `pending`, and `unavailable`. The `registry_checked_at` timestamp records the last successful registry lookup. A failed registry lookup can still leave an update visible if a different local image has already been pulled.
 
 ### Update request
 
@@ -82,7 +96,8 @@ Operators must still back up the complete data directory before upgrades. Atomic
 - The queue condition protects queue state; dedicated locks protect active updates, audit writes, last-run data, registry cache, and MQTT startup.
 - Background threads are created during the application lifespan and receive a shared stop event during shutdown.
 - MQTT sockets have finite timeouts so shutdown and recovery cannot block forever.
-- Registry results are cached to keep ordinary dashboard requests bounded after the first lookup.
+- A full scan checks up to four services in parallel. Local dashboard reads bypass the scan lock. Image locks serialize lookups for the same key, and cache writes merge entries under a file lock within the process.
+- Successful cache entries track the local digest observed at lookup time separately from the registry digest. A pending update can therefore be reused until the interval expires or the local tag changes.
 
 ## HTTP and Browser Security
 

@@ -35,7 +35,12 @@ class ServiceConfig(BaseModel):
     compose_service: str | None = None
     release_notes: str | None = None
     update_enabled: bool = False
+    docker_managed: bool = False
     metadata: dict[str, Any] = Field(default_factory=dict)
+
+    @property
+    def container_name(self) -> str:
+        return str(self.container or self.metadata.get("container") or self.id).lstrip("/")
 
 
 class DockerImportCandidate(BaseModel):
@@ -49,10 +54,21 @@ class DockerImportCandidate(BaseModel):
     suggested_service: ServiceConfig
 
 
+class DockerSyncResult(BaseModel):
+    total: int = 0
+    added: int = 0
+    refreshed: int = 0
+    removed: int = 0
+    removed_ids: list[str] = Field(default_factory=list, exclude=True)
+    excluded: int = 0
+
+
 class Settings(BaseModel):
     schema_version: Literal[1] = 1
     update_interval_minutes: int = Field(default=60, ge=1, le=10080)
     language: str = Field(default="en", pattern=r"^[a-z]{2,3}(-[A-Z]{2})?$")
+    docker_auto_sync: bool = False
+    docker_sync_excluded: list[str] = Field(default_factory=list)
     mqtt_enabled: bool = False
     mqtt_host: str = ""
     mqtt_port: int = Field(default=1883, ge=1, le=65535)
@@ -79,6 +95,7 @@ class SettingsPatch(BaseModel):
     schema_version: Literal[1] | None = None
     update_interval_minutes: int | None = Field(default=None, ge=1, le=10080)
     language: str | None = Field(default=None, pattern=r"^[a-z]{2,3}(-[A-Z]{2})?$")
+    docker_auto_sync: bool | None = None
     mqtt_enabled: bool | None = None
     mqtt_host: str | None = None
     mqtt_port: int | None = Field(default=None, ge=1, le=65535)
@@ -121,5 +138,7 @@ class ServiceStatus(BaseModel):
     update_source: str | None = None
     queue_position: int | None = None
     last_run: dict[str, Any] | None = None
+    registry_status: Literal["fresh", "pending", "unavailable"] | None = None
+    registry_checked_at: int | None = None
     checked_at: int | None = None
     state: str = "unknown"

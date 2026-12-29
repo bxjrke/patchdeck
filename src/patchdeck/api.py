@@ -8,10 +8,11 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import FileResponse
 
 from .assets import PATCHDECK_LOGO_URL
-from .docker_import import list_container_candidates, service_from_container
+from .docker_import import assign_services, list_container_candidates, service_from_container
 from .icon_cache import cache_service_icon, cached_icon_for_slug, safe_icon_slug
 from .models import (
     DockerImportCandidate,
+    DockerSyncResult,
     ServiceConfig,
     ServiceStatus,
     Settings,
@@ -66,6 +67,10 @@ def put_service(service_id: str, service: ServiceConfig, runtime: RuntimeDepende
     if existing:
         merged = existing.model_dump()
         merged.update(service.model_dump(include=service.model_fields_set))
+        if "update_enabled" in service.model_fields_set:
+            merged["metadata"].pop("update_action_enabled", None)
+        if existing.docker_managed and merged["container"] != existing.container:
+            merged["docker_managed"] = False
         service = ServiceConfig.model_validate(merged)
     service = enrich_service_from_docker(service)
     return persist_service(service, runtime)
@@ -82,8 +87,18 @@ def delete_service(service_id: str, runtime: RuntimeDependency) -> Response:
 
 
 @router.get("/status")
-def get_status(runtime: RuntimeDependency, refresh: bool = False) -> list[ServiceStatus]:
+def get_status(runtime: RuntimeDependency, refresh: bool = False, cached: bool = False) -> list[ServiceStatus]:
+    if cached and not refresh:
+        return runtime.engine.statuses(cached_only=True)
     return runtime.engine.statuses(force_registry_refresh=refresh)
+
+
+@router.get("/services/{service_id}/status")
+def get_service_status(service_id: str, runtime: RuntimeDependency, refresh: bool = False) -> ServiceStatus:
+    service = runtime.store.get_service(service_id)
+    if not service or not service.enabled:
+        raise HTTPException(status_code=404, detail="service not found")
+    return runtime.engine.service_status(service, force_registry_refresh=refresh)
 
 
 @router.post("/services/{service_id}/update", status_code=status.HTTP_202_ACCEPTED)
@@ -105,7 +120,7 @@ def update_all_services(runtime: RuntimeDependency, payload: UpdateAllRequest | 
 
 @router.get("/update-queue")
 def get_update_queue(runtime: RuntimeDependency) -> dict[str, object]:
-    return runtime.engine.queue_snapshot()
+    return {**runtime.engine.queue_snapshot(), "services_revision": runtime.store.services_revision}
 
 
 @router.post("/services/{service_id}/refresh")
@@ -153,32 +168,48 @@ def lookup_icon(slug: str, runtime: RuntimeDependency) -> FileResponse:
 
 @router.get("/import/docker")
 def get_docker_import_candidates(runtime: RuntimeDependency) -> list[DockerImportCandidate]:
-    configured_ids = {service.id for service in runtime.store.list_services()}
     try:
-        return list_container_candidates(configured_ids)
+        return list_container_candidates(runtime.store.list_services())
     except Exception as exc:
         raise HTTPException(status_code=503, detail=f"Docker import unavailable: {exc}") from exc
+
+
+@router.get("/import/docker/status")
+def docker_sync_status(runtime: RuntimeDependency) -> dict[str, Any]:
+    return runtime.engine.docker_sync_status
+
+
+@router.post("/import/docker/all")
+def import_all_containers(runtime: RuntimeDependency) -> DockerSyncResult:
+    try:
+        return runtime.engine.sync_docker()
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail="Docker import unavailable") from exc
 
 
 @router.post("/import/docker/{candidate_id}")
 def import_docker_candidate(candidate_id: str, runtime: RuntimeDependency) -> ServiceConfig:
-    configured_ids = {service.id for service in runtime.store.list_services()}
-    try:
-        candidates = list_container_candidates(configured_ids)
-    except Exception as exc:
-        raise HTTPException(status_code=503, detail=f"Docker import unavailable: {exc}") from exc
+    candidates = get_docker_import_candidates(runtime)
     for candidate in candidates:
         if candidate.id == candidate_id:
-            return persist_service(candidate.suggested_service, runtime)
+            if candidate.already_configured:
+                raise HTTPException(status_code=409, detail="container already configured")
+            candidate.suggested_service = cache_service_icon(candidate.suggested_service, runtime.store.data_dir)
+            with runtime.store.edit_services() as (services, _):
+                assign_services(candidates, list(services.values()))
+                if candidate.already_configured:
+                    raise HTTPException(status_code=409, detail="container already configured")
+                services[candidate.suggested_service.id] = candidate.suggested_service
+            return candidate.suggested_service
     raise HTTPException(status_code=404, detail="candidate not found")
 
 
 def update_settings(runtime: AppRuntime, changes: dict[str, Any]) -> Settings:
     previous = runtime.engine.effective_settings()
-    data = runtime.store.get_settings().model_dump()
-    data.update(changes)
-    updated = runtime.store.update_settings(Settings.model_validate(data))
+    updated = runtime.store.patch_settings(changes)
     current = runtime.engine.effective_settings()
+    if current.docker_auto_sync != previous.docker_auto_sync:
+        runtime.engine.request_docker_sync()
     if mqtt_enabled(previous) and not mqtt_enabled(current):
         runtime.engine.clear_mqtt_entities(previous)
     return public_settings(updated)

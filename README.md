@@ -37,7 +37,7 @@ Replace the two example host paths, then start Patchdeck:
 docker compose up -d
 ```
 
-Open `http://SERVER:8000`, scan Docker, import the services you want to manage, and enable updates only for the selected services.
+Open `http://SERVER:8000` and go to **Settings → Docker import**. Choose individual containers or add them all at once.
 
 The Compose-files mount is optional for discovery and update-status checks, but required before Patchdeck can run Compose updates. Keep host and container paths identical where possible because Docker Compose labels normally contain absolute host paths.
 
@@ -46,6 +46,8 @@ See the [Docker deployment guide](docs/DOCKER.md) for volume details, MQTT setup
 ## Features
 
 - Service overview with installed and latest image versions where they can be detected.
+- Search by service, container, or image and filter by pending updates or issues. The bulk action applies to visible, update-enabled services.
+- Expand a row to check a single service, review its image and last update, or see when the registry last responded successfully.
 - Manual updates through `docker compose pull` and `docker compose up -d --no-deps`.
 - Docker scan/import with automatic Compose project, file, service, image, and container detection.
 - Safe Patchdeck self-updates through an ephemeral helper container.
@@ -58,6 +60,17 @@ See the [Docker deployment guide](docs/DOCKER.md) for volume details, MQTT setup
 - Release-note link testing.
 - English UI with German translation.
 - Multi-architecture images for `linux/amd64` and `linux/arm64`.
+
+## Docker import and service sync
+
+The `main` image includes two controls in **Settings → Docker import**.
+
+- **Add all** imports missing containers once, including stopped containers. Existing names and update permissions are preserved. You can still choose containers individually.
+- **Keep services in sync** is off by default. When enabled, Patchdeck checks Docker immediately, on startup and every five minutes. It adds new containers and removes entries for deleted containers, including previously configured Docker services with an explicit container. Patchdeck itself and custom adapters stay in the list. Switch it off to keep the current list as it is.
+
+Bulk import and sync add services with installation disabled. Enable manual updates per service after checking its Compose settings. Sync only changes Patchdeck's list. It never starts, stops, updates or deletes a Docker container.
+
+Removing a service by hand during sync excludes its container from later automatic imports. Use **Add all** or choose the container individually to include it again. Before automatic removal, Patchdeck saves the previous list in `services.before-docker-sync.json` in the data directory. Each removal batch replaces this snapshot.
 
 ## Translations
 

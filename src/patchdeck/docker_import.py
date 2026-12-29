@@ -6,14 +6,18 @@ import socket
 from typing import Any
 from urllib.parse import quote
 
-from .models import AdapterKind, DockerImportCandidate, ServiceConfig, UpdatePolicy
+from .models import AdapterKind, DockerImportCandidate, DockerSyncResult, ServiceConfig, UpdatePolicy
+from .store import JsonStore
 
+SELF_UPDATE_HELPER_PREFIX = "patchdeck-self-update-helper-"
 DOCKER_SOCKET = "/var/run/docker.sock"
 GENERIC_ICON_SLUGS = {"docker", "linuxserver"}
 
 
 def slug(value: str) -> str:
     normalized = re.sub(r"[^a-z0-9_-]+", "-", value.lower()).strip("-_")
+    if len(normalized) == 1:
+        return f"container-{normalized}"
     return normalized[:64] or "container"
 
 
@@ -92,6 +96,7 @@ def service_from_container(container: str, base: ServiceConfig | None = None, so
         compose_service=compose_service or (base.compose_service if base else None),
         release_notes=base.release_notes if base else None,
         update_enabled=base.update_enabled if base else False,
+        docker_managed=bool(base and base.docker_managed),
         metadata=base.metadata if base else {},
     )
 
@@ -146,53 +151,108 @@ def decode_chunked(body: bytes) -> bytes:
     return bytes(decoded)
 
 
-def list_container_candidates(configured_ids: set[str], socket_path: str = DOCKER_SOCKET) -> list[DockerImportCandidate]:
+def list_container_candidates(configured: list[ServiceConfig], socket_path: str = DOCKER_SOCKET) -> list[DockerImportCandidate]:
     containers = docker_get("/containers/json?all=1", socket_path=socket_path)
+    if not isinstance(containers, list):
+        raise ValueError("Invalid Docker container list")
     candidates: list[DockerImportCandidate] = []
     for item in containers:
-        names = item.get("Names") or []
-        name = str(names[0]).lstrip("/") if names else item.get("Id", "")[:12]
+        names = item.get("Names")
+        if not item.get("Id") or not isinstance(names, list) or not names or not names[0]:
+            raise ValueError("Incomplete Docker container list")
+        name = str(names[0]).lstrip("/")
+        if not name or not item.get("Image"):
+            raise ValueError("Incomplete Docker container data")
+        if name.startswith(SELF_UPDATE_HELPER_PREFIX):
+            continue
         labels = item.get("Labels") or {}
-        compose_project = labels.get("com.docker.compose.project")
         compose_service = labels.get("com.docker.compose.service")
-        compose_file = labels.get("com.docker.compose.project.config_files")
-        compose_project_dir = labels.get("com.docker.compose.project.working_dir")
-        service_id = slug(compose_service or name)
         image = str(item.get("Image") or "")
+        if re.fullmatch(r"(?:sha256:)?[0-9a-f]{64}", image):
+            # Docker sometimes lists the local ID after a tag moves.
+            details = docker_get(f"/containers/{quote(item['Id'], safe='')}/json", socket_path=socket_path)
+            image = str(details["Config"]["Image"])
         service = ServiceConfig(
-            id=service_id,
-            name=(compose_service or name).replace("-", " ").replace("_", " ").title(),
+            id=slug(name),
+            name=name.replace("-", " ").replace("_", " ").title(),
             adapter=AdapterKind.DOCKER,
-            enabled=True,
             update_policy=UpdatePolicy.DISABLED,
             container=name,
             image=image,
             icon_slug=icon_slug_for_service(compose_service or name, image),
-            compose_file=compose_file,
-            compose_project_dir=compose_project_dir,
+            compose_file=labels.get("com.docker.compose.project.config_files"),
+            compose_project_dir=labels.get("com.docker.compose.project.working_dir"),
             compose_service=compose_service,
             update_enabled=True,
-            metadata={
-                "container": name,
-                "image": image,
-                "icon_slug": icon_slug_for_service(compose_service or name, image),
-                "compose_project": compose_project,
-                "compose_file": compose_file,
-                "compose_project_dir": compose_project_dir,
-                "compose_service": compose_service,
-                "update_action_enabled": True,
-            },
         )
-        candidates.append(
-            DockerImportCandidate(
-                id=str(item.get("Id", ""))[:12],
-                name=name,
-                image=image,
-                state=str(item.get("State") or "unknown"),
-                compose_project=compose_project,
-                compose_service=compose_service,
-                already_configured=service_id in configured_ids,
-                suggested_service=service,
-            )
-        )
+        candidates.append(DockerImportCandidate(
+            id=item["Id"][:12], name=name, image=image,
+            state=str(item.get("State") or "unknown"),
+            compose_project=labels.get("com.docker.compose.project"),
+            compose_service=compose_service, suggested_service=service,
+        ))
+    candidates.sort(key=lambda candidate: candidate.name.casefold())
+    assign_services(candidates, configured)
     return candidates
+
+
+def assign_services(candidates: list[DockerImportCandidate], configured: list[ServiceConfig]) -> None:
+    """Match by Docker identity, never by a potentially shared Compose service label."""
+    by_container = {service.container_name: service for service in configured}
+    by_id = {name[:12]: service for name, service in by_container.items() if re.fullmatch("[a-f0-9]{12,64}", name)}
+    used = {"patchdeck", *(service.id for service in configured)}
+    for candidate in candidates:
+        existing = by_container.get(candidate.name) or by_id.get(candidate.id)
+        candidate.already_configured = existing is not None
+        if existing:
+            candidate.suggested_service.id = existing.id
+            continue
+        base = slug(candidate.name)
+        service_id = base
+        index = 2
+        while service_id in used:
+            suffix = f"-{index}"
+            service_id = base[:64 - len(suffix)] + suffix
+            index += 1
+        used.add(service_id)
+        candidate.suggested_service.id = service_id
+
+
+def sync_containers(store: JsonStore, *, automatic: bool) -> DockerSyncResult:
+    # Docker I/O happens before the transaction. Recheck identities and opt-in
+    # inside it so an edit or a switch-off during the scan always takes effect.
+    candidates = list_container_candidates([])
+    result = DockerSyncResult(total=len(candidates))
+    with store.edit_services() as (services, settings):
+        if automatic and not settings.docker_auto_sync:
+            return result
+        assign_services(candidates, list(services.values()))
+        seen = {candidate.name for candidate in candidates}
+        seen_ids = {candidate.id for candidate in candidates}
+        for candidate in candidates:
+            detected = candidate.suggested_service
+            existing = services.get(detected.id)
+            if existing is None:
+                if automatic and candidate.name in settings.docker_sync_excluded:
+                    result.excluded += 1
+                    continue
+                services[detected.id] = detected.model_copy(update={"docker_managed": True, "update_enabled": False})
+                result.added += 1
+            elif existing.docker_managed:
+                changes = detected.model_dump(include={"image", "compose_service", "compose_file", "compose_project_dir"})
+                updated = existing.model_copy(update=changes)
+                if updated != existing:
+                    services[existing.id] = updated
+                    result.refreshed += 1
+        if automatic:
+            for service_id in list(services):
+                service = services[service_id]
+                if service_id == "patchdeck" or service.adapter != AdapterKind.DOCKER:
+                    continue
+                if service.container_name in seen or service.container_name[:12] in seen_ids:
+                    continue
+                if service.container or service.metadata.get("container"):
+                    del services[service_id]
+                    result.removed_ids.append(service_id)
+            result.removed = len(result.removed_ids)
+    return result
