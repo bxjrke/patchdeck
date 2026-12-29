@@ -1,21 +1,19 @@
 # Patchdeck
 
-Patchdeck is a focused web UI for manually updating selected Docker Compose services on a Linux server. It discovers Compose metadata from Docker, shows available image updates, runs controlled service updates, and can expose the same actions as Home Assistant MQTT update entities.
+Patchdeck helps you check and update Docker Compose services on a Linux server. Compare installed and available versions, review release notes, and choose which updates to install. You can also manage updates from Home Assistant over MQTT.
 
-Patchdeck is designed for private homelabs:
+[Quick start](#quick-start) · [Docker import and sync](#docker-import-and-service-sync) · [Mobile screenshots](#on-your-phone) · [Home Assistant](#mqtt-and-home-assistant)
 
-- Docker and Docker Compose only.
-- Updates run only when explicitly requested.
-- One selected service is updated at a time.
-- No built-in authentication or authorization layer.
-- No additional host service is required for Patchdeck self-updates.
+![Patchdeck dashboard comparing installed and available versions for five services, with updates for Home Assistant and Grocy](docs/screenshots/overview.png)
+
+*Screenshots show the development build with sample data. Patchdeck installs updates only on request, one service at a time.*
 
 > [!WARNING]
-> Mounting the Docker socket gives Patchdeck effective administrative control over the host. Keep it on a trusted network or behind authenticated access; do not expose it directly to the public internet.
+> Patchdeck has no built-in sign-in. Mounting the Docker socket gives it administrative control over the host. Keep it on a trusted network or behind authenticated access.
 
 ## Quick Start
 
-Create a Compose file:
+Create a Compose file using the versioned image below. To try the dashboard and Docker sync shown here, change the image to `ghcr.io/bxjrke/patchdeck:main`. That tag tracks the development branch.
 
 ```yaml
 services:
@@ -37,11 +35,34 @@ Replace the two example host paths, then start Patchdeck:
 docker compose up -d
 ```
 
-Open `http://SERVER:8000` and go to **Settings → Docker import**. Choose individual containers or add them all at once.
+Open `http://SERVER:8000` and go to **Settings → Docker import**. Choose individual containers or use **Add all** on the development build.
 
 The Compose-files mount is optional for discovery and update-status checks, but required before Patchdeck can run Compose updates. Keep host and container paths identical where possible because Docker Compose labels normally contain absolute host paths.
 
 See the [Docker deployment guide](docs/DOCKER.md) for volume details, MQTT setup, image tags, architectures, and deployment guidance.
+
+## Docker import and service sync
+
+![Docker import settings with Add all, individual selection, and a switch showing the last sync with two additions and one removal](docs/screenshots/docker-import.png)
+
+In **Settings → Docker import** on `main`, choose how Patchdeck maintains your list.
+
+- **Add all** imports missing containers once, including stopped containers. Existing names and update permissions are preserved. You can still choose containers individually.
+- **Keep services in sync** is off by default. When enabled, Patchdeck checks Docker immediately, on startup and every five minutes. It adds new containers and removes entries for deleted containers, including previously configured Docker services with an explicit container. Patchdeck itself and custom adapters stay in the list. Switch it off to keep the current list as it is.
+
+Bulk import and sync add services with installation disabled. Enable manual updates per service after checking its Compose settings. Sync only changes Patchdeck's list. It never starts, stops, updates or deletes a Docker container.
+
+Removing a service by hand during sync excludes its container from later automatic imports. Use **Add all** or choose the container individually to include it again. Before automatic removal, Patchdeck saves the previous list in `services.before-docker-sync.json` in the data directory. Each removal batch replaces this snapshot.
+
+## On your phone
+
+Search for a service and expand it to see its image, version and last registry check. During a batch update, the dashboard shows which image is downloading and which service is next.
+
+<p align="center">
+  <a href="docs/screenshots/service-details.png"><img src="docs/screenshots/service-details.png" width="43%" align="top" alt="Light theme on mobile with Home Assistant expanded and its Check again button"></a>
+  &nbsp;
+  <a href="docs/screenshots/update-progress.png"><img src="docs/screenshots/update-progress.png" width="43%" align="top" alt="German dark theme on mobile with Home Assistant at 64 percent and Grocy next in the queue"></a>
+</p>
 
 ## Features
 
@@ -60,17 +81,6 @@ See the [Docker deployment guide](docs/DOCKER.md) for volume details, MQTT setup
 - Release-note link testing.
 - English UI with German translation.
 - Multi-architecture images for `linux/amd64` and `linux/arm64`.
-
-## Docker import and service sync
-
-The `main` image includes two controls in **Settings → Docker import**.
-
-- **Add all** imports missing containers once, including stopped containers. Existing names and update permissions are preserved. You can still choose containers individually.
-- **Keep services in sync** is off by default. When enabled, Patchdeck checks Docker immediately, on startup and every five minutes. It adds new containers and removes entries for deleted containers, including previously configured Docker services with an explicit container. Patchdeck itself and custom adapters stay in the list. Switch it off to keep the current list as it is.
-
-Bulk import and sync add services with installation disabled. Enable manual updates per service after checking its Compose settings. Sync only changes Patchdeck's list. It never starts, stops, updates or deletes a Docker container.
-
-Removing a service by hand during sync excludes its container from later automatic imports. Use **Add all** or choose the container individually to include it again. Before automatic removal, Patchdeck saves the previous list in `services.before-docker-sync.json` in the data directory. Each removal batch replaces this snapshot.
 
 ## Translations
 
