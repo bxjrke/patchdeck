@@ -6,6 +6,7 @@ import socket
 from typing import Any
 from urllib.parse import quote
 
+from .compose import apply_compose_defaults
 from .models import AdapterKind, DockerImportCandidate, DockerSyncResult, ServiceConfig, UpdatePolicy
 from .store import JsonStore
 
@@ -79,7 +80,7 @@ def service_from_container(container: str, base: ServiceConfig | None = None, so
     service_id = base.id if base else slug(compose_service or name)
     display_name = (compose_service or name).replace("-", " ").replace("_", " ").title()
     detected_icon = icon_slug_for_service(compose_service or name, image)
-    return ServiceConfig(
+    service = ServiceConfig(
         id=service_id,
         name=(base.name if base and base.name else display_name),
         adapter=base.adapter if base else AdapterKind.DOCKER,
@@ -97,8 +98,10 @@ def service_from_container(container: str, base: ServiceConfig | None = None, so
         release_notes=base.release_notes if base else None,
         update_enabled=base.update_enabled if base else False,
         docker_managed=bool(base and base.docker_managed),
+        use_compose_defaults=base.use_compose_defaults if base else True,
         metadata=base.metadata if base else {},
     )
+    return apply_compose_defaults(service)
 
 
 def docker_get(path: str, socket_path: str = DOCKER_SOCKET) -> Any:
@@ -183,13 +186,13 @@ def list_container_candidates(configured: list[ServiceConfig], socket_path: str 
             compose_file=labels.get("com.docker.compose.project.config_files"),
             compose_project_dir=labels.get("com.docker.compose.project.working_dir"),
             compose_service=compose_service,
-            update_enabled=True,
+            use_compose_defaults=True,
         )
         candidates.append(DockerImportCandidate(
             id=item["Id"][:12], name=name, image=image,
             state=str(item.get("State") or "unknown"),
             compose_project=labels.get("com.docker.compose.project"),
-            compose_service=compose_service, suggested_service=service,
+            compose_service=compose_service, suggested_service=apply_compose_defaults(service),
         ))
     candidates.sort(key=lambda candidate: candidate.name.casefold())
     assign_services(candidates, configured)
@@ -236,11 +239,11 @@ def sync_containers(store: JsonStore, *, automatic: bool) -> DockerSyncResult:
                 if automatic and candidate.name in settings.docker_sync_excluded:
                     result.excluded += 1
                     continue
-                services[detected.id] = detected.model_copy(update={"docker_managed": True, "update_enabled": False})
+                services[detected.id] = detected.model_copy(update={"docker_managed": True})
                 result.added += 1
             elif existing.docker_managed:
                 changes = detected.model_dump(include={"image", "compose_service", "compose_file", "compose_project_dir"})
-                updated = existing.model_copy(update=changes)
+                updated = apply_compose_defaults(existing.model_copy(update=changes))
                 if updated != existing:
                     services[existing.id] = updated
                     result.refreshed += 1

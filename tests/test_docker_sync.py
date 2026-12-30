@@ -14,13 +14,16 @@ from patchdeck.update_engine import service_update_enabled
 client = TestClient(main.app, headers={"X-Patchdeck-Request": "1"})
 
 
-def container(name, number, *, image="app:latest", state="running", compose="web"):
+def container(name, number, *, image="app:latest", state="running", compose="web", compose_file=None):
+    labels = {"com.docker.compose.service": compose} if compose else {}
+    if compose_file:
+        labels["com.docker.compose.project.config_files"] = compose_file
     return {
         "Id": f"{number:012x}" + "b" * 52,
         "Names": ["/" + name],
         "Image": image,
         "State": state,
-        "Labels": {"com.docker.compose.service": compose} if compose else {},
+        "Labels": labels,
     }
 
 
@@ -62,17 +65,17 @@ def test_all_adds_once_with_no_install_rights_or_external_downloads(tmp_path, mo
             assert client.post(f"/api/services/{service.id}/update").status_code == 403
 
 
-def test_auto_sync_removes_missing_docker_services_only_and_saves_snapshot(tmp_path, monkeypatch):
+def test_auto_sync_removes_missing_docker_services_only_and_saves_snapshot(tmp_path, monkeypatch, compose_file):
     main.store.upsert_service(ServiceConfig(id="patchdeck", name="Patchdeck", container="self"))
     main.store.upsert_service(ServiceConfig(id="custom", name="Custom", container="local", adapter=AdapterKind.CUSTOM))
     main.store.upsert_service(ServiceConfig(id="other", name="Other"))
     main.store.upsert_service(ServiceConfig(id="old", name="Old", container="removed"))
-    rows = [container("cache", 11), container("db", 12), container("temporary", 13)]
+    rows = [container("cache", 11, compose_file=compose_file), container("db", 12), container("temporary", 13)]
     inventory(monkeypatch, rows)
     assert main.engine.sync_docker().removed == 0
     service = main.store.get_service("cache")
     main.store.upsert_service(service.model_copy(update={"name": "Custom title", "update_enabled": True}))
-    rows[:] = [container("cache", 15, image="app:v2"), container("db", 12, state="exited"), container("new", 17)]
+    rows[:] = [container("cache", 15, image="app:v2", compose_file=compose_file), container("db", 12, state="exited"), container("new", 17)]
     assert main.engine.sync_docker(automatic=True).added == 0
     assert main.store.get_service("temporary")
     client.patch("/api/settings", json={"docker_auto_sync": True}).raise_for_status()
@@ -165,3 +168,75 @@ def test_monitoring_only_does_not_offer_mqtt_install(monkeypatch):
     discovery = {json.loads(data)["unique_id"]: json.loads(data) for topic, data, _ in messages if topic.endswith("/config") and data}
     assert "command_topic" not in discovery["patchdeck_readonly"]
     assert discovery["patchdeck_manual"]["command_topic"] == "patchdeck/manual/command"
+
+
+def test_compose_policy_on_bulk_individual_and_automatic_import(tmp_path, monkeypatch, compose_file):
+    rows = [container("plain", 1, compose=None), container("first", 2, compose_file=compose_file)]
+    inventory(monkeypatch, rows)
+    monkeypatch.setattr(api, "cache_service_icon", lambda item, _: item)
+    assert client.post("/api/import/docker/" + rows[1]["Id"][:12]).json()["update_enabled"]
+    rows.append(container("second", 3, state="exited", compose_file=compose_file))
+    assert main.engine.sync_docker().added == 2
+    rows.append(container("third", 4, compose_file=compose_file))
+    main.store.patch_settings({"docker_auto_sync": True})
+    assert main.engine.sync_docker(automatic=True).added == 1
+    assert {s.id for s in JsonStore(tmp_path).list_services() if service_update_enabled(s)} == {"first", "second", "third"}
+    assert not main.store.get_service("plain").update_enabled
+    assert client.post("/api/services/plain/update").json()["detail"] == "compose_missing"
+    monkeypatch.setattr(update_engine, "docker_status_snapshot", lambda: None)
+    states = {s["id"]: s for s in client.get("/api/status?cached=true").json()}
+    assert states["plain"]["update_blocked_reason"] == "compose_missing"
+    assert states["second"]["update_blocked_reason"] is None
+    assert states["second"]["update_enabled"]
+    queued = []
+    monkeypatch.setattr(main.engine, "enqueue_update", lambda item, _: (queued.append(item.id) or {"id": item.id}, True))
+    assert client.post("/api/updates", json={"service_ids": list(states)}).json()["queued"] == 3
+    assert sorted(queued) == ["first", "second", "third"]
+
+
+def test_migrate_imported_without_sync_then_respect_explicit_opt_out(tmp_path, monkeypatch, compose_file):
+    legacy = [
+        {"id": "photos", "name": "Photos", "container": "photos", "docker_managed": True, "update_enabled": False,
+         "compose_service": "web", "compose_file": compose_file, "update_policy": "disabled", "metadata": {}},
+        {"id": "other", "name": "Other", "docker_managed": True, "update_enabled": False, "update_policy": "disabled"},
+    ]
+    (tmp_path / "services.json").write_text(json.dumps(legacy))
+    store = JsonStore(tmp_path)
+    assert not store.get_settings().docker_auto_sync
+    assert store.get_service("photos").update_enabled
+    assert store.get_service("photos").update_policy == "manual"
+    assert not store.get_service("other").update_enabled
+    monkeypatch.setattr(main.runtime, "store", store)
+    monkeypatch.setattr(api, "enrich_service_from_docker", lambda item: item)
+    inventory(monkeypatch, [container("photos", 1, compose_file=compose_file)])
+    edits = {"id": "photos", "name": "Album", "update_enabled": True, "update_policy": "manual"}
+    edited = client.put("/api/services/photos", json=edits).json()
+    assert edited["use_compose_defaults"]
+    assert client.put("/api/services/photos", json={**edited, "update_enabled": False}).status_code == 200
+    restored = JsonStore(tmp_path)
+    restored.patch_settings({"docker_auto_sync": True})
+    docker_import.sync_containers(restored, automatic=True)
+    service = restored.get_service("photos")
+    assert service.name == "Album" and not service.update_enabled and service.update_policy == "disabled"
+    assert update_engine.update_blocked_reason(service) == "updates_disabled"
+
+
+def test_compose_prerequisites_are_rechecked_before_enqueuing(tmp_path, monkeypatch, compose_file):
+    extra = tmp_path / "override.yml"
+    inventory(monkeypatch, [container("photos", 1, compose_file=f"{compose_file}, {extra}")])
+    main.engine.sync_docker()
+    service = main.store.get_service("photos")
+    assert not service.update_enabled
+    assert update_engine.update_blocked_reason(service) == "compose_unreadable"
+    extra.write_text("services: {}")
+    assert service_update_enabled(service)
+    assert client.get("/api/services").json()[0]["update_enabled"]
+    extra.unlink()
+    assert client.post("/api/services/photos/update").status_code == 403
+    assert not main.engine.queue_snapshot()["pending"]
+    service = service.model_copy(update={"compose_file": None, "compose_project_dir": str(tmp_path)})
+    assert service_update_enabled(service)
+    service.compose_service = None
+    assert update_engine.update_blocked_reason(service) == "compose_service_missing"
+    service.compose_file = "bad\npath"
+    assert update_engine.update_blocked_reason(service) == "compose_invalid"

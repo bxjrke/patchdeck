@@ -19,16 +19,16 @@ from pathlib import Path
 from typing import Any, Literal
 from urllib.parse import quote
 
+from .compose import SAFE_DOCKER_NAME_RE, compose_target, split_compose_files, update_blocked_reason
 from .docker_import import SELF_UPDATE_HELPER_PREFIX, docker_get, icon_slug_for_service, sync_containers
 from .icon_cache import cache_service_icon
-from .models import DockerSyncResult, ServiceConfig, ServiceStatus, Settings, UpdatePolicy
+from .models import DockerSyncResult, ServiceConfig, ServiceStatus, Settings
 from .store import JsonStore, atomic_write_text
 
 DOCKER_BIN = os.environ.get("PATCHDECK_DOCKER_BIN", "/usr/bin/docker")
 COMPOSE_BIN = os.environ.get("PATCHDECK_COMPOSE_BIN", "/usr/libexec/docker/cli-plugins/docker-compose")
 _MQTT_UNSET = object()
 DOCKER_SYNC_INTERVAL = 300
-SAFE_DOCKER_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 SELF_UPDATE_JOB_ID_RE = re.compile(r"^[0-9]{10}-[a-f0-9]{8}$")
 SELF_UPDATE_START_GRACE_SECONDS = 30
 
@@ -264,7 +264,7 @@ class UpdateEngine:
                 return ServiceStatus(
                     service_id=service.id, id=service.id, name=service.name,
                     container=service_container(service), image=service_image(service),
-                    registry_status="unavailable",
+                    registry_status="unavailable", update_blocked_reason="check_failed",
                 )
 
         if cached_only or len(services) < 2:
@@ -305,6 +305,7 @@ class UpdateEngine:
                 release_notes_url=mock.get("release_notes_url"),
                 update_available=bool(mock.get("update_available", current != latest)),
                 update_enabled=False,
+                update_blocked_reason="monitor_only",
                 update_in_progress=mock_update_in_progress,
                 update_percentage=mock.get("update_percentage"),
                 update_started_at=mock.get("update_started_at"),
@@ -374,6 +375,7 @@ class UpdateEngine:
         elif update_available and latest_display == current_display:
             # Rebuilds can carry an unchanged version label.
             latest_display = short_digest(latest_digest)
+        blocked = update_blocked_reason(service)
         return ServiceStatus(
             service_id=service_id,
             id=service_id,
@@ -393,7 +395,8 @@ class UpdateEngine:
                 service.release_notes or service.metadata.get("release_notes"), latest_label, cached_only=cached_only,
             ),
             update_available=update_available,
-            update_enabled=service_update_enabled(service),
+            update_enabled=blocked is None,
+            update_blocked_reason=blocked,
             update_in_progress=bool(active_update),
             update_percentage=(active_update or {}).get("update_percentage"),
             update_started_at=(active_update or {}).get("started_at"),
@@ -461,28 +464,14 @@ class UpdateEngine:
 
     def run_update(self, service: ServiceConfig, source: str = "unknown") -> UpdateRunResult:
         service_id = service.id
-        compose_file = service.compose_file or service.metadata.get("compose_file") or ""
-        project_dir = service.compose_project_dir or service.metadata.get("compose_project_dir") or service.metadata.get("compose_project") or ""
-        compose_service = service.compose_service or service.metadata.get("compose_service") or service.id
-        if not compose_file and project_dir and Path(project_dir).is_dir():
-            for name in ("docker-compose.yml", "compose.yaml", "compose.yml"):
-                candidate = Path(project_dir) / name
-                if candidate.exists():
-                    compose_file = str(candidate)
-                    break
-        if not project_dir and compose_file:
-            try:
-                project_dir = str(Path(split_compose_files(compose_file)[0]).parent)
-            except ValueError:
-                project_dir = ""
-        if not compose_file or not compose_service:
+        try:
+            compose_files, project_dir, compose_service = compose_target(service)
+        except (OSError, ValueError, TypeError) as exc:
+            return UpdateRunResult(1, str(exc))
+        if not compose_files or not SAFE_DOCKER_NAME_RE.fullmatch(compose_service):
             return UpdateRunResult(1, "Service is not fully configured.")
         if service_id == "patchdeck":
-            return self.start_self_update_helper(service, source, compose_file, project_dir, compose_service)
-        try:
-            compose_files = split_compose_files(compose_file)
-        except ValueError as exc:
-            return UpdateRunResult(1, str(exc))
+            return self.start_self_update_helper(service, source, ",".join(compose_files), project_dir, compose_service)
         pull = compose_command(compose_files, "pull", compose_service)
         up = compose_command(compose_files, "up", "-d", "--no-deps", compose_service)
         self.mark_update_active(service_id, True, phase="Pulling image", update_percentage=50)
@@ -1002,7 +991,7 @@ def service_image(service: ServiceConfig) -> str:
 
 
 def service_update_enabled(service: ServiceConfig) -> bool:
-    return bool(service.enabled and (service.update_enabled or service.metadata.get("update_action_enabled") or service.update_policy == UpdatePolicy.MANUAL))
+    return update_blocked_reason(service) is None
 
 
 def sort_statuses(statuses: list[ServiceStatus]) -> list[ServiceStatus]:
@@ -1022,16 +1011,6 @@ def run_cmd(args: list[str], cwd: str | None = None, timeout: int = 45) -> tuple
         return proc.returncode, "\n".join(part for part in [proc.stdout, proc.stderr] if part).strip()
     except Exception as exc:
         return 1, str(exc)
-
-
-def split_compose_files(compose_file: str) -> list[str]:
-    files = [item.strip() for item in compose_file.split(",") if item.strip()]
-    if not files:
-        raise ValueError("Compose file is not configured.")
-    for item in files:
-        if any(char in item for char in ("\x00", "\r", "\n")):
-            raise ValueError("Compose file path contains invalid characters.")
-    return files
 
 
 def compose_command(compose_files: list[str], *args: str) -> list[str]:

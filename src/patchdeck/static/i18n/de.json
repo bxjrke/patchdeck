@@ -13,7 +13,7 @@
   "delete": "Löschen",
   "display": "Darstellung",
   "dockerImport": "Docker-Import",
-  "dockerImportIntro": "Füge laufende und gestoppte Container auf einmal hinzu. Beim Sammelimport bleiben Updates für neue Dienste aus.",
+  "dockerImportIntro": "Füge laufende und gestoppte Container hinzu. Mit lesbarer Compose-Datei sind manuelle Updates standardmäßig erlaubt.",
   "dockerScanFailed": "Docker ist nicht erreichbar. Prüfe die Verbindung und versuche es erneut.",
   "edit": "Einstellungen öffnen",
   "error": "Fehler",
@@ -32,7 +32,7 @@
   "lastUpdate": "Letztes Update",
   "loadingServices": "Dienste werden geladen…",
   "manual": "Manuell",
-  "manualUpdateAction": "Update-Aktion anzeigen",
+  "manualUpdateAction": "Manuelle Compose-Updates erlauben",
   "mqttEnabled": "MQTT",
   "mqttHost": "MQTT-Host",
   "mqttPassword": "MQTT-Passwort",
@@ -155,5 +155,14 @@
   "dockerNoChanges": "Alle Container sind bereits erfasst.",
   "dockerExcluded": "Manuell entfernte Dienste bleiben beim automatischen Abgleich ausgeschlossen.",
   "dockerSaveFailed": "Abgleich konnte nicht gespeichert werden. Versuche es erneut.",
-  "dockerSyncCounts": "{added} neu · {removed} entfernt"
+  "dockerSyncCounts": "{added} neu · {removed} entfernt",
+  "blocked_compose_missing": "Keine Compose-Datei gefunden",
+  "blocked_compose_unreadable": "Compose-Datei nicht lesbar oder nicht eingebunden",
+  "blocked_compose_directory_unavailable": "Compose-Projektordner nicht erreichbar",
+  "blocked_compose_service_missing": "Compose-Dienst fehlt oder ist ungültig",
+  "blocked_compose_invalid": "Ungültiger Compose-Pfad",
+  "blocked_updates_disabled": "Updates in den Einstellungen deaktiviert",
+  "blocked_service_disabled": "Dienst deaktiviert",
+  "blocked_monitor_only": "Nur Statusanzeige",
+  "blocked_check_failed": "Installation wegen Prüffehler nicht verfügbar"
 }

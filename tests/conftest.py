@@ -16,6 +16,13 @@ from patchdeck.store import JsonStore  # noqa: E402
 from patchdeck.update_engine import UpdateEngine  # noqa: E402
 
 
+@pytest.fixture
+def compose_file(tmp_path):
+    path = tmp_path / "compose.yaml"
+    path.write_text("services:\n  web:\n    image: example/web:latest\n")
+    return str(path)
+
+
 @pytest.fixture(autouse=True)
 def isolated_runtime(tmp_path, monkeypatch):
     """No test may read or write the developer's ./data directory."""

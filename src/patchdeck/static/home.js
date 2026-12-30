@@ -239,7 +239,8 @@ function updateProgressHtml(service, job, running, queued) {
 }
 
 function hasIssue(service) {
-  return service.registry_status === 'unavailable' || !service.current_version ||
+  return (service.update_available && !service.update_enabled) ||
+    service.registry_status === 'unavailable' || !service.current_version ||
     !service.latest_version || ['stopped', 'exited', 'paused', 'restarting', 'unknown', 'dead'].includes(service.state) ||
     service.last_run?.ok === false;
 }
@@ -325,6 +326,17 @@ function renderServiceCards(statuses, queue = homeQueue) {
   filterServices();
 }
 
+function installHint(service) {
+  if (service.update_enabled) return '';
+  const reason = service.update_blocked_reason;
+  if (!reason && !service.update_available) return '';
+  const label = esc(tr('blocked_' + reason, tr('blocked_monitor_only')));
+  if (reason === 'updates_disabled') {
+    return '<a class="install-hint" href="/settings#service-' + encodeURIComponent(service.service_id) + '">' + label + '</a>';
+  }
+  return '<span class="install-hint">' + label + '</span>';
+}
+
 function serviceRow(service, job) {
   const id = esc(service.service_id);
   const name = esc(service.name || service.service_id);
@@ -362,11 +374,12 @@ function serviceRow(service, job) {
   return '<div class="identity">' + logoHtml(service) + '<div><h2>' + name + '</h2>' +
       '<span class="runtime" data-role="container-state" data-state="' + esc(service.state) + '">' + esc(state || '—') + '</span></div></div>' +
     '<div class="versions ' + versionClass + '">' +
-      '<div><span class="sr-only">' + esc(tr('installed')) + '</span>' + esc(service.current_version || '—') + '</div>' +
+      '<div><span class="sr-only">' + esc(tr('installed')) + '</span>' + versionHtml(service.current_version || '—') + '</div>' +
       '<i data-lucide="arrow-right" aria-hidden="true"></i>' +
       '<div><span class="sr-only">' + esc(tr('available')) + '</span>' + availableVersion + '</div>' +
     '</div>' +
-    '<div class="service-state">' + badge + (service.last_run?.ok === false ? '<span class="failed">' + esc(tr('updateJobFailedShort')) + '</span>' : '') + '</div>' +
+    '<div class="service-state">' + badge + (busy ? '' : installHint(service)) +
+      (service.last_run?.ok === false ? '<span class="failed">' + esc(tr('updateJobFailedShort')) + '</span>' : '') + '</div>' +
     action + updateProgressHtml(service, job, running, queued) +
     '<details><summary aria-label="' + esc(tr('details')) + ': ' + name + '"><i data-lucide="chevron-down" aria-hidden="true"></i></summary>' +
     '<div class="row-details"><dl><div><dt>' + esc(tr('container')) + '</dt><dd>' + esc(service.container || '—') + '</dd></div>' +
@@ -392,8 +405,10 @@ function formatTs(value) {
 }
 
 function versionHtml(value, releaseUrl) {
-  if (!/^https?:\/\//i.test(releaseUrl)) return esc(value);
-  return '<a class="version-link" href="' + esc(releaseUrl) + '" target="_blank" rel="noreferrer">' + esc(value) + '<i data-lucide="external-link" aria-hidden="true"></i></a>';
+  const label = /^sha256:[a-f0-9]{12}$/i.test(value)
+    ? '<span title="' + esc(value) + '"><span class="sr-only">sha256:</span>' + esc(value.slice(7)) + '</span>' : esc(value);
+  if (!/^https?:\/\//i.test(releaseUrl)) return label;
+  return '<a class="version-link" href="' + esc(releaseUrl) + '" target="_blank" rel="noreferrer">' + label + '<i data-lucide="external-link" aria-hidden="true"></i></a>';
 }
 
 function showHomeFeedback(message, state = 'error') {

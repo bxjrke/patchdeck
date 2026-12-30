@@ -13,7 +13,7 @@
   "delete": "Delete",
   "display": "Display",
   "dockerImport": "Docker import",
-  "dockerImportIntro": "Add running and stopped containers at once. Bulk import keeps updates disabled for new services.",
+  "dockerImportIntro": "Add running and stopped containers at once. Manual updates are enabled by default when Patchdeck can read the Compose file.",
   "dockerScanFailed": "Docker is unavailable. Check the connection and try again.",
   "edit": "Open settings",
   "error": "Error",
@@ -32,7 +32,7 @@
   "lastUpdate": "Last update",
   "loadingServices": "Loading services…",
   "manual": "Manual",
-  "manualUpdateAction": "Show update action",
+  "manualUpdateAction": "Allow manual Compose updates",
   "mqttEnabled": "MQTT",
   "mqttHost": "MQTT host",
   "mqttPassword": "MQTT password",
@@ -155,5 +155,14 @@
   "dockerNoChanges": "All containers are already listed.",
   "dockerExcluded": "Manually removed services stay excluded from automatic sync.",
   "dockerSaveFailed": "Could not save your sync preference. Try again.",
-  "dockerSyncCounts": "{added} added · {removed} removed"
+  "dockerSyncCounts": "{added} added · {removed} removed",
+  "blocked_compose_missing": "No Compose file found",
+  "blocked_compose_unreadable": "Compose file unreadable or not mounted",
+  "blocked_compose_directory_unavailable": "Compose project directory unavailable",
+  "blocked_compose_service_missing": "Missing or invalid Compose service name",
+  "blocked_compose_invalid": "Invalid Compose path",
+  "blocked_updates_disabled": "Updates disabled in settings",
+  "blocked_service_disabled": "Service disabled",
+  "blocked_monitor_only": "Monitoring only",
+  "blocked_check_failed": "Check failed. Installation unavailable."
 }

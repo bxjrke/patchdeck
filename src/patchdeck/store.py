@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from pathlib import Path
 from threading import Lock
 
+from .compose import apply_compose_defaults
 from .models import ServiceConfig, Settings
 
 
@@ -46,7 +47,7 @@ class JsonStore:
     def _load_services(self) -> dict[str, ServiceConfig]:
         try:
             raw = json.loads(self._services_path.read_text(encoding="utf-8"))
-            services = [ServiceConfig.model_validate(migrate_service_item(item)) for item in raw]
+            services = [apply_compose_defaults(ServiceConfig.model_validate(migrate_service_item(item))) for item in raw]
             return {service.id: service for service in services}
         except FileNotFoundError:
             return {}
@@ -171,6 +172,10 @@ def _fsync_directory(path: Path) -> None:
 
 
 def migrate_service_item(item: dict[str, object]) -> dict[str, object]:
+    # 0.7.1 bulk imports were always created with installation disabled.
+    # After migration an explicit opt-out must survive sync and restart.
+    if item.get("docker_managed") and "use_compose_defaults" not in item:
+        item = {**item, "use_compose_defaults": True}
     metadata = item.get("metadata")
     if not isinstance(metadata, dict):
         return item

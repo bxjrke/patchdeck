@@ -11,11 +11,11 @@ from patchdeck.store import JsonStore
 from patchdeck.update_engine import UpdateEngine
 
 
-def test_queue_worker_survives_an_unexpected_job_failure(tmp_path, monkeypatch) -> None:
+def test_queue_worker_survives_an_unexpected_job_failure(tmp_path, monkeypatch, compose_file) -> None:
     store = JsonStore(tmp_path)
     engine = UpdateEngine(store)
-    first = ServiceConfig(id="first-service", name="First", update_enabled=True)
-    second = ServiceConfig(id="second-service", name="Second", update_enabled=True)
+    first = ServiceConfig(id="first-service", name="First", update_enabled=True, compose_file=compose_file, compose_service="web")
+    second = first.model_copy(update={"id": "second-service", "name": "Second"})
     store.upsert_service(first)
     store.upsert_service(second)
     second_started = threading.Event()
@@ -86,11 +86,12 @@ def test_queue_snapshot_reports_live_phase_without_status_lookup(tmp_path, monke
     assert snapshot["active"]["update_percentage"] == 50
 
 
-def test_bulk_queue_uses_candidates_and_keeps_self_update_last(tmp_path, monkeypatch) -> None:
+def test_bulk_queue_uses_candidates_and_keeps_self_update_last(tmp_path, monkeypatch, compose_file) -> None:
     store = JsonStore(tmp_path)
     engine = UpdateEngine(store)
     for service_id in ("patchdeck", "grocy", "disabled"):
-        store.upsert_service(ServiceConfig(id=service_id, name=service_id, update_enabled=service_id != "disabled", update_policy="disabled"))
+        store.upsert_service(ServiceConfig(id=service_id, name=service_id, update_enabled=service_id != "disabled",
+                                           update_policy="disabled", compose_file=compose_file, compose_service="web"))
     queued = []
 
     def fail_status_lookup(*_args, **_kwargs):

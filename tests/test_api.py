@@ -262,7 +262,7 @@ def test_icon_lookup_does_not_serve_files_outside_icon_directory(tmp_path, monke
     assert client.get("/api/icons/lookup/demo").status_code == 404
 
 
-def test_docker_import_enables_updates_by_default(monkeypatch) -> None:
+def test_docker_import_enables_updates_with_compose(monkeypatch, compose_file) -> None:
     def fake_docker_get(path: str, socket_path: str = docker_import.DOCKER_SOCKET):
         assert path == "/containers/json?all=1"
         return [
@@ -271,7 +271,10 @@ def test_docker_import_enables_updates_by_default(monkeypatch) -> None:
                 "Names": ["/filebrowser"],
                 "Image": "filebrowser/filebrowser:s6",
                 "State": "running",
-                "Labels": {"com.docker.compose.service": "filebrowser"},
+                "Labels": {
+                    "com.docker.compose.service": "web",
+                    "com.docker.compose.project.config_files": compose_file,
+                },
             }
         ]
 
@@ -280,7 +283,7 @@ def test_docker_import_enables_updates_by_default(monkeypatch) -> None:
     candidates = docker_import.list_container_candidates([])
 
     assert candidates[0].suggested_service.update_enabled is True
-    assert candidates[0].suggested_service.update_policy == "disabled"
+    assert candidates[0].suggested_service.update_policy == "manual"
     assert candidates[0].suggested_service.icon_slug == "filebrowser"
 
 
@@ -328,11 +331,11 @@ def test_patchdeck_service_cannot_be_deleted(tmp_path, monkeypatch) -> None:
     assert test_store.get_service("patchdeck") is not None
 
 
-def test_update_queue_runs_services_strictly_in_order(tmp_path, monkeypatch) -> None:
+def test_update_queue_runs_services_strictly_in_order(tmp_path, monkeypatch, compose_file) -> None:
     store = JsonStore(tmp_path)
     engine = UpdateEngine(store)
-    first = ServiceConfig(id="first-service", name="First", update_enabled=True)
-    second = ServiceConfig(id="second-service", name="Second", update_enabled=True)
+    first = ServiceConfig(id="first-service", name="First", update_enabled=True, compose_file=compose_file, compose_service="web")
+    second = first.model_copy(update={"id": "second-service", "name": "Second"})
     store.upsert_service(first)
     store.upsert_service(second)
     calls: list[str] = []
@@ -355,9 +358,9 @@ def test_update_queue_runs_services_strictly_in_order(tmp_path, monkeypatch) -> 
     assert [job["state"] for job in queue["recent"][-2:]] == ["succeeded", "succeeded"]
 
 
-def test_update_endpoint_queues_instead_of_running_inline(tmp_path, monkeypatch) -> None:
+def test_update_endpoint_queues_instead_of_running_inline(tmp_path, monkeypatch, compose_file) -> None:
     store = use_test_store(tmp_path, monkeypatch)
-    service = ServiceConfig(id="queued-service", name="Queued", update_enabled=True)
+    service = ServiceConfig(id="queued-service", name="Queued", update_enabled=True, compose_file=compose_file, compose_service="web")
     store.upsert_service(service)
     queued: list[tuple[str, str]] = []
 

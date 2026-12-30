@@ -110,6 +110,24 @@ async function exercise(engine) {
     assert.equal(await page.locator('#refresh-status').getAttribute('aria-busy'), null);
     assert.equal(await visible.count(), rows.length);
     await page.waitForSelector('#update-all:enabled');
+    // Both rows still report available versions. Only the runnable one
+    // contributes to the install action.
+    const example = rows.filter(row => row.update_available);
+    await page.route('**/api/status?cached=true', route => route.fulfill({json: [
+      example[0],
+      {...example[1], update_enabled: false, update_blocked_reason: 'compose_missing'},
+      {...example[1], service_id: 'monitor', update_enabled: false, update_blocked_reason: 'updates_disabled'},
+    ]}));
+    await page.reload();
+    await page.waitForSelector('#update-all:enabled');
+    assert.equal(await page.locator('.install-update').count(), 1);
+    assert.equal(await page.locator('.install-hint').count(), 2);
+    assert.match(await page.locator('span.install-hint').innerText(), /Compose/);
+    assert.equal(await page.locator('a.install-hint').getAttribute('href'), '/settings#service-monitor');
+    for (const width of [320, 390, 768, 998, 1440]) {
+      await page.setViewportSize({width, height: 844});
+      assert.equal(await page.evaluate(() => document.documentElement.scrollWidth > innerWidth), false);
+    }
     assert.deepEqual(errors, []);
     console.log('PASS', engine.name(), 'retry, filters, scoped updates, single check, offline queue, slow registry, long names');
   } finally {

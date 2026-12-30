@@ -50,7 +50,9 @@ In **Settings → Docker import** on `main`, choose how Patchdeck maintains your
 - **Add all** imports missing containers once, including stopped containers. Existing names and update permissions are preserved. You can still choose containers individually.
 - **Keep services in sync** is off by default. When enabled, Patchdeck checks Docker immediately, on startup and every five minutes. It adds new containers and removes entries for deleted containers, including previously configured Docker services with an explicit container. Patchdeck itself and custom adapters stay in the list. Switch it off to keep the current list as it is.
 
-Bulk import and sync add services with installation disabled. Enable manual updates per service after checking its Compose settings. Sync only changes Patchdeck's list. It never starts, stops, updates or deletes a Docker container.
+Manual installation is enabled by default for imported containers with a Compose service name, readable Compose files and an accessible project directory. This also applies to services previously added by bulk import or sync. Turn off **Updates allowed** in a service's settings to keep it read-only across future scans and restarts. Sync never installs updates or starts, stops or deletes a Docker container.
+
+The overview explains why installation is unavailable. For example, a standalone container can have a newer image but no Compose file. If the file exists on the host, check that Patchdeck can read it at the same path inside the container. When updates are disabled in settings, the message links directly to the service's switch.
 
 Removing a service by hand during sync excludes its container from later automatic imports. Use **Add all** or choose the container individually to include it again. Before automatic removal, Patchdeck saves the previous list in `services.before-docker-sync.json` in the data directory. Each removal batch replaces this snapshot.
 

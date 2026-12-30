@@ -36,6 +36,7 @@ class ServiceConfig(BaseModel):
     release_notes: str | None = None
     update_enabled: bool = False
     docker_managed: bool = False
+    use_compose_defaults: bool = False
     metadata: dict[str, Any] = Field(default_factory=dict)
 
     @property
@@ -132,6 +133,7 @@ class ServiceStatus(BaseModel):
     release_notes_url: str | None = None
     update_available: bool = False
     update_enabled: bool = False
+    update_blocked_reason: str | None = None
     update_in_progress: bool = False
     update_percentage: int | None = Field(default=None, ge=0, le=100)
     update_started_at: int | None = None

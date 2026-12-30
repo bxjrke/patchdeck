@@ -19,6 +19,13 @@ async function loadSettingsPage() {
   view.removeAttribute('aria-busy');
   view.removeAttribute('inert');
   refreshIcons();
+  const serviceId = location.hash.match(/^#service-([a-z0-9][a-z0-9_-]{1,63})$/)?.[1];
+  if (serviceId) {
+    toggleServiceSettings(serviceId);
+    const control = document.getElementById('edit-update-action-' + serviceId);
+    control?.focus({preventScroll: true});
+    control?.closest('.service-config')?.scrollIntoView({block: 'center'});
+  }
 }
 
 async function loadSettings() {
@@ -389,8 +396,9 @@ async function createService() {
     name: document.querySelector('#service-name').value.trim(),
     adapter: 'docker',
     enabled: true,
-    update_policy: document.querySelector('#service-update-action').checked ? 'manual' : 'disabled',
-    update_enabled: document.querySelector('#service-update-action').checked,
+    use_compose_defaults: document.querySelector('#service-update-action').checked,
+    update_policy: 'disabled',
+    update_enabled: false,
     container: document.querySelector('#service-container').value.trim(),
     release_notes: document.querySelector('#service-release-notes').value.trim(),
     logo_url: document.querySelector('#service-logo-url').value.trim(),

@@ -259,7 +259,7 @@ SETTINGS_VIEW = '''
         </div>
         <div class="docker-options">
           <div>
-            <p data-i18n="dockerImportIntro">Add running and stopped containers at once. Bulk import keeps updates disabled for new services.</p>
+            <p data-i18n="dockerImportIntro">Add running and stopped containers at once. Manual updates are enabled by default when Patchdeck can read the Compose file.</p>
             <div class="actions">
               <button type="button" data-action="import-all"><i data-lucide="plus" aria-hidden="true"></i><span data-i18n="dockerAddAll">Add all</span></button>
               <button type="button" class="secondary" data-action="scan-docker" aria-controls="docker-candidates" aria-expanded="false"><i data-lucide="scan-line" aria-hidden="true"></i><span data-i18n="scanDocker">Choose individually</span></button>
@@ -302,7 +302,7 @@ SETTINGS_VIEW = '''
         <div class="grid settings-grid">
           <label><span>ID</span><input id="service-id" required pattern="[a-z0-9]([a-z0-9_]|-){1,63}" autocapitalize="none" spellcheck="false" placeholder="homeassistant"></label>
           <label><span data-i18n="name">Display name</span><input id="service-name" required placeholder="Home Assistant"></label>
-          <label class="toggle-row"><span data-i18n="manualUpdateAction">Show update action</span><input id="service-update-action" type="checkbox" role="switch"></label>
+          <label class="toggle-row"><span data-i18n="manualUpdateAction">Allow manual Compose updates</span><input id="service-update-action" type="checkbox" role="switch" checked></label>
           <label><span data-i18n="container">Container name</span><input id="service-container" placeholder="homeassistant"></label>
           <label class="wide"><span data-i18n="iconPath">Icon path</span><input id="service-logo-url" placeholder="/data/icons/homeassistant.svg or https://example/icon.svg"></label>
           <label class="wide"><span data-i18n="releaseNotesField">Release notes source</span><input id="service-release-notes" placeholder="homeassistant"><small data-i18n="releaseNotesHelp">Optional. Use homeassistant for the built-in Home Assistant lookup, or enter a URL. URLs may include {version}, which is replaced with the detected version.</small><button type="button" class="secondary release-notes-preview" data-action="preview-release-notes" data-selector="#service-release-notes"><i data-lucide="external-link" aria-hidden="true"></i><span data-i18n="previewReleaseNotes">Preview link</span></button></label>

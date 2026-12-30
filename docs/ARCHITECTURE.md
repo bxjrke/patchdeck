@@ -25,6 +25,7 @@ One Patchdeck instance owns one Docker daemon and one data directory. Running se
 | `store.py` | Atomic JSON persistence and migrations | Docker, MQTT, HTTP |
 | `update_engine.py` | Status orchestration, serialized update queue, lifecycle | HTML and route definitions |
 | `docker_import.py` | Docker discovery, identity matching and service reconciliation | File formats, scheduling |
+| `compose.py` | Compose file resolution, local readiness checks and default permissions | Docker commands, network calls |
 | `icon_cache.py` | Local icon acquisition and caching | API routing |
 | `static/*.js` and `static/app.css` | Browser behavior and presentation | Server-side state |
 
@@ -52,6 +53,8 @@ Runtime status is a separate `GET /api/status` operation. Keeping these flows se
 ### Docker service inventory
 
 `GET /api/import/docker` previews running and stopped containers. `POST /api/import/docker/all` adds missing services in one store transaction. Container names and IDs establish identity across Compose projects. Slug collisions receive unique service IDs. A dedicated worker fills the icon cache after import.
+
+Imported services follow Compose availability until an operator changes their update switch. The store recognizes older bulk imports by `docker_managed` and the absence of `use_compose_defaults`. An explicit switch change clears `use_compose_defaults`, preserving the operator's choice. Status responses include `update_blocked_reason` separately from image availability. Web actions, MQTT and the queue worker check the same local prerequisites before dispatch. These checks cover files, the project directory and the service name without parsing Compose projects on each page load.
 
 `PATCH /api/settings` accepts `docker_auto_sync`. Enabling it wakes the background worker. `GET /api/import/docker/status` returns the last attempt and counts. Automatic scans repeat every five minutes and defer while a Patchdeck update is active. The worker validates the Docker response before editing anything, rechecks the switch under the store lock, and saves a recovery snapshot before pruning. Unavailable Docker leaves the list intact. The queue response includes a service revision so open dashboards can refresh after list changes.
 

@@ -8,6 +8,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request, Response, status
 from fastapi.responses import FileResponse
 
 from .assets import PATCHDECK_LOGO_URL
+from .compose import apply_compose_defaults, update_blocked_reason
 from .docker_import import assign_services, list_container_candidates, service_from_container
 from .icon_cache import cache_service_icon, cached_icon_for_slug, safe_icon_slug
 from .models import (
@@ -21,7 +22,7 @@ from .models import (
     UpdatePolicy,
 )
 from .runtime import AppRuntime
-from .update_engine import mqtt_enabled, service_update_enabled
+from .update_engine import mqtt_enabled
 
 router = APIRouter(prefix="/api")
 
@@ -56,7 +57,8 @@ def patch_settings(settings: SettingsPatch, runtime: RuntimeDependency) -> Setti
 def list_services(runtime: RuntimeDependency) -> list[ServiceConfig]:
     # Configuration reads must stay cheap. Runtime/update ordering belongs to
     # /status and must not make this endpoint contact Docker registries.
-    return sorted(runtime.store.list_services(), key=lambda service: (service.name.casefold(), service.id))
+    services = (apply_compose_defaults(s) for s in runtime.store.list_services())
+    return sorted(services, key=lambda service: (service.name.casefold(), service.id))
 
 
 @router.put("/services/{service_id}")
@@ -64,14 +66,25 @@ def put_service(service_id: str, service: ServiceConfig, runtime: RuntimeDepende
     if service.id != service_id:
         raise HTTPException(status_code=400, detail="service id mismatch")
     existing = runtime.store.get_service(service_id)
+    supplied = service.model_fields_set
+    changing_permission = bool(supplied & {"update_policy", "update_enabled"})
     if existing:
         merged = existing.model_dump()
-        merged.update(service.model_dump(include=service.model_fields_set))
-        if "update_enabled" in service.model_fields_set:
-            merged["metadata"].pop("update_action_enabled", None)
+        merged.update(service.model_dump(include=supplied))
         if existing.docker_managed and merged["container"] != existing.container:
             merged["docker_managed"] = False
         service = ServiceConfig.model_validate(merged)
+    elif not changing_permission and "use_compose_defaults" not in supplied:
+        service.use_compose_defaults = service.adapter == "docker"
+    if changing_permission:
+        allowed = service.update_enabled if "update_enabled" in supplied else service.update_policy == UpdatePolicy.MANUAL
+        # A client may PUT the complete service it read, including the old
+        # default flag. An explicit switch change takes precedence.
+        if existing and allowed != apply_compose_defaults(existing).update_enabled:
+            service.use_compose_defaults = False
+        service.metadata.pop("update_action_enabled", None)
+        service.update_enabled = allowed
+        service.update_policy = UpdatePolicy.MANUAL if allowed else UpdatePolicy.DISABLED
     service = enrich_service_from_docker(service)
     return persist_service(service, runtime)
 
@@ -106,8 +119,9 @@ def update_service(service_id: str, runtime: RuntimeDependency) -> dict[str, obj
     service = runtime.store.get_service(service_id)
     if not service:
         raise HTTPException(status_code=404, detail="service not found")
-    if not service_update_enabled(service):
-        raise HTTPException(status_code=403, detail="service is not enabled for updates")
+    blocked = update_blocked_reason(service)
+    if blocked:
+        raise HTTPException(status_code=403, detail=blocked)
     job, added = runtime.engine.enqueue_update(service, "web")
     return {"ok": True, "queued": added, "job": job}
 
@@ -222,7 +236,7 @@ def public_settings(settings: Settings) -> Settings:
 
 
 def persist_service(service: ServiceConfig, runtime: AppRuntime) -> ServiceConfig:
-    return runtime.store.upsert_service(cache_service_icon(service, runtime.store.data_dir))
+    return runtime.store.upsert_service(cache_service_icon(apply_compose_defaults(service), runtime.store.data_dir))
 
 
 def ensure_self_service(runtime: AppRuntime) -> None:
@@ -257,8 +271,8 @@ def ensure_self_service(runtime: AppRuntime) -> None:
         "id": "patchdeck",
         "name": "Patchdeck",
         "enabled": True,
-        "update_policy": "manual",
-        "update_enabled": True,
+        "update_policy": base.update_policy,
+        "update_enabled": base.update_enabled,
         "logo_url": PATCHDECK_LOGO_URL,
         "icon_slug": None,
         "release_notes": "https://github.com/bxjrke/patchdeck/releases",
